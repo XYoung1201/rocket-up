@@ -1,0 +1,16 @@
+{
+  "name": "@rocket-up/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "NODE_ENV=production tsx src/index.ts"
+  },
+  "dependencies": {
+    "@rocket-up/core": "*",
+    "ws": "^8.18.0",
+    "tsx": "^4.19.0"
+  },
+  "devDependencies": { "@types/ws": "^8.5.12", "@types/node": "^22.10.0" }
+}
