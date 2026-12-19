@@ -1,0 +1,24 @@
+Rocket Up | 地球纹理来源 · Earth texture credits
+
+地球昼面、夜面和云层由 Solar System Scope / INOVE 提供。
+Earth Day Map, Earth Night Map and Earth Clouds by Solar System Scope / INOVE.
+https://www.solarsystemscope.com/textures/
+
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+Original files and changes
+* https://www.solarsystemscope.com/textures/download/8k_earth_daymap.jpg
+  → earth_daymap.webp, resized to 6144 × 3072 and recompressed.
+* https://www.solarsystemscope.com/textures/download/8k_earth_nightmap.jpg
+  → earth_nightmap.webp, resized to 4096 × 2048 and recompressed.
+* https://www.solarsystemscope.com/textures/download/8k_earth_clouds.jpg
+  → earth_clouds.webp, resized to 4096 × 2048 and recompressed.
+
+The renderer combines the maps on an ellipsoid and applies custom lighting,
+atmospheric effects, cloud motion and detail. The maps are illustrative.
+They do not depict live weather. No endorsement is implied.
+
+上述原图经缩放、WebP 压缩，用于椭球地表与大气的实时合成。
+着色器加入昼夜过渡、随时间变化的云层、地表照明和大气效果。
+图中云层用于模拟环境，不代表实时气象。以上署名仅适用于列出的三个文件。

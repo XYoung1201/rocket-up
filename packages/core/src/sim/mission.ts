@@ -69,6 +69,7 @@ interface Rocket {
 
 interface Debris {
   id: number; kind: DebrisSnap['kind']; index: number;
+  release: NonNullable<DebrisSnap['release']>;
   r: Vec3; v: Vec3; q: Quat; w: Vec3; mass: number; cdA: number; alive: boolean; label: string;
 }
 
@@ -150,7 +151,7 @@ export class MissionSim {
       dynQ: 0, mach: 0, vRel: 0, ambientP: 101325, aoa: 0, maxQ: 0, maxQT: 0, maxQLogged: false, machLogged: false,
       guidance: null, nextGuidT: 0, restartsLeft: this.spec.stages[this.spec.stages.length - 1].restarts,
     };
-    this.rocket.q = this.rocketAttitude(unit(r0));
+    this.holdOnPad(this.t);
     if (!la.feasible) this.log('warn', 'launch', 'inc', `目标倾角 ${cfg.target.inc.toFixed(1)}° 低于发射场纬度，按最小可达倾角 ${(la.incEff * RAD).toFixed(1)}° 发射`);
     this.log('info', 'system', 'cfg', `任务配置：${this.spec.name} · ${this.site.name} → ${cfg.target.name}，发射方位角 ${(this.az * RAD).toFixed(2)}°`);
   }
@@ -171,12 +172,13 @@ export class MissionSim {
     const s = this.spec;
     const sc = this.cfg.satellite;
     return {
+      id: s.id,
       diameter: s.diameter,
       stages: s.stages.map((st, i) => ({
         name: st.name, length: st.length, diameter: st.diameter, fuel: st.fuel, engines: st.engines, solid: st.solid, vacuum: i > 0,
         flame: FUELS[st.fuel].flame, flameCore: FUELS[st.fuel].flameCore,
       })),
-      boosters: s.boosters ? { count: s.boosters.count, length: s.boosters.length, diameter: s.boosters.diameter, fuel: s.boosters.fuel, solid: s.boosters.solid, flame: FUELS[s.boosters.fuel].flame, flameCore: FUELS[s.boosters.fuel].flameCore } : null,
+      boosters: s.boosters ? { count: s.boosters.count, engines: s.boosters.engines, length: s.boosters.length, diameter: s.boosters.diameter, fuel: s.boosters.fuel, solid: s.boosters.solid, flame: FUELS[s.boosters.fuel].flame, flameCore: FUELS[s.boosters.fuel].flameCore } : null,
       fairing: { length: s.fairing.length, diameter: s.fairing.diameter },
       satellite: { bus: sc.bus, wingLength: sc.wing.length, wingWidth: sc.wing.width, wingCount: sc.wing.count },
     };
@@ -195,7 +197,10 @@ export class MissionSim {
           this.phase = 'PRELAUNCH';
           this.t = -this.cfg.countdown;
           this.rocket.engineOn = false;
+          this.rocket.engineStartT = 0;
+          this.rocket.thrust = 0;
           this.rocket.throttle = 0;
+          this.holdOnPad(this.t);
           this.log('warn', 'launch', 'scrub', '发射中止，倒计时复位');
         }
         break;
@@ -246,7 +251,6 @@ export class MissionSim {
     let steps = 0;
     while (done < dtTotal - 1e-9 && steps < maxSteps) {
       const dt = Math.min(this.chooseDt(dtTotal), dtTotal - done);
-      this.stepDt = dt;
       this.step(dt);
       done += dt;
       steps++;
@@ -266,13 +270,13 @@ export class MissionSim {
     if (this.sat?.rcsOn || this.sat?.deploying) dt = Math.min(dt, 0.1);
     if (this.sat && this.sat.settings.mode === 'DETUMBLE') dt = Math.min(dt, 0.25);
     if (this.sat && this.sat.settings.mode !== 'DETUMBLE' && this.sat.attErrAngle > 5 * DEG) dt = Math.min(dt, 0.5);
-    this.stepDt = dt;
     return dt;
   }
 
   /* ================= 主步进 ================= */
 
   step(dt: number) {
+    this.stepDt = dt;
     const t0 = this.t;
     this.updateEphemeris();
     if (this.phase === 'PRELAUNCH') {
@@ -280,16 +284,25 @@ export class MissionSim {
       return;
     }
     if (this.phase === 'COUNTDOWN') {
-      this.countdownStep(dt);
-      this.t += dt;
+      // 终止于精确的 T0，不能因网络步长或浮点累积让离台和助推点火错后一帧。
+      const held = Math.max(0, Math.min(-this.t, dt));
+      this.countdownStep(held);
+      this.t += held;
+      if (this.t > -1e-9) this.t = 0;
       this.holdOnPad(this.t);
-      if (this.t >= 0 && !this.rocket.liftoff) this.liftoff();
+      if (this.t === 0 && !this.rocket.liftoff) this.liftoff();
+      const push = this.thrustNow(this.rocket.ambientP);
+      this.rocket.thrust = push.T + push.Tb;
+      if (dt - held > 1e-9) this.step(dt - held);
       return;
     }
     // 上升段 / 滑行 / 在轨
+    // 分离事件在 rocketStep 的 RK4 步末发生。新分离体已处于 t+dt，再积分会超前一整步。
+    const debrisCount = this.debris.length;
+    const hadSatellite = !!this.sat;
     if (this.phase === 'ASCENT' || this.phase === 'COAST') this.rocketStep(dt);
-    if (this.sat) this.satStep(dt);
-    this.debrisStep(dt);
+    if (hadSatellite) this.satStep(dt);
+    this.debrisStep(dt, debrisCount);
     this.t += dt;
     if (!this.headless) this.stationStep();
   }
@@ -325,13 +338,13 @@ export class MissionSim {
 
   private countdownStep(dt: number) {
     const t1 = this.t + dt;
-    const passes = (x: number) => this.t < x && t1 >= x;
+    const passes = (x: number) => this.t < x - 1e-9 && t1 >= x - 1e-9;
     if (passes(-10)) this.log('info', 'launch', 'arms', 'T-10 s 摆杆摆开，转电完成');
     if (passes(-5)) this.log('info', 'launch', 'water', 'T-5 s 喷水降噪系统启动');
     const st0 = this.spec.stages[0];
     if (!st0.solid && passes(-3)) {
       this.rocket.engineOn = true;
-      this.rocket.engineStartT = t1;
+      this.rocket.engineStartT = -3;
       this.log('major', 'launch', 'ignite', `T-3 s ${st0.name}发动机点火，推力爬升`);
     }
     if (this.rocket.engineOn) this.rocket.throttle = clamp((t1 - this.rocket.engineStartT) / 2.5, 0, 1);
@@ -809,7 +822,8 @@ export class MissionSim {
     this.rocket.guid = 'PASSIVE';
     this.rocket.w = this.rng.gauss3(0.3 * DEG);
     this.phase = 'ORBIT';
-    this.debris.push({ id: this.debId++, kind: 'upper', index: R.stage, r: R.r, v: R.v, q: R.q, w: R.w, mass: this.rocketMass(), cdA: 2.2 * 12, alive: true, label: '末级' });
+    this.debris.push({ id: this.debId++, kind: 'upper', index: R.stage, r: R.r, v: R.v, q: R.q, w: R.w, mass: this.rocketMass(), cdA: 2.2 * 12, alive: true, label: '末级',
+      release: { t: this.t + this.stepDt, point: qRotateInv(R.q, sub(R.r, satR)), q: R.q } });
     this.log('major', 'orbit', 'sep', `星箭分离！分离速度 ${dvSep.toFixed(2)} m/s，初始角速度 ${(norm(tip) * RAD).toFixed(2)}°/s，进入速率阻尼`);
   }
 
@@ -1021,12 +1035,14 @@ export class MissionSim {
     const s4 = stateAdd(S, k3, dt);
     const k4 = deriv(s4.r, s4.v, s4.q, s4.w, s4.h);
     const c = dt / 6;
+    // 已发布的遥测仍引用上一步的向量。先复制，再累加，避免缓存帧里的卫星
+    // 提前一个积分步移动，导致同帧的末级在近景中偏离数百米。
+    S.r = [...S.r]; S.v = [...S.v]; S.w = [...S.w];
     for (let k = 0; k < 3; k++) {
       S.r[k] += c * (k1.dr[k] + 2 * k2.dr[k] + 2 * k3.dr[k] + k4.dr[k]);
       S.v[k] += c * (k1.dv[k] + 2 * k2.dv[k] + 2 * k3.dv[k] + k4.dv[k]);
       S.w[k] += c * (k1.dw[k] + 2 * k2.dw[k] + 2 * k3.dw[k] + k4.dw[k]);
     }
-    S.r = [...S.r] as Vec3; S.v = [...S.v] as Vec3; S.w = [...S.w] as Vec3;
     const qn: Quat = [0, 0, 0, 0];
     for (let k = 0; k < 4; k++) qn[k] = S.q[k] + c * (k1.dq[k] + 2 * k2.dq[k] + 2 * k3.dq[k] + k4.dq[k]);
     S.q = qNormalize(qn);
@@ -1250,12 +1266,21 @@ export class MissionSim {
   /* ================= 残骸 ================= */
 
   private spawnDebris(kind: Debris['kind'], index: number, r: Vec3, v: Vec3, q: Quat, mass: number, cdA: number, label: string) {
-    this.debris.push({ id: this.debId++, kind, index, r: [...r], v: [...v], q: [...q] as Quat, w: this.rng.gauss3(kind === 'fairing' ? 12 * DEG : 2 * DEG), mass, cdA, alive: true, label });
+    const w = this.rng.gauss3(kind === 'fairing' ? 12 * DEG : 2 * DEG);
+    // 抛罩弹簧使两半罩绕各自质心沿相反方向张开，保留小幅随机滚动。
+    if (kind === 'fairing') {
+      w[0] *= 0.16;
+      w[1] *= 0.16;
+      w[2] = (index === 0 ? 1 : -1) * (14 * DEG + Math.min(5 * DEG, Math.abs(w[2])));
+    }
+    const release = { t: this.t + this.stepDt, point: qRotateInv(q, sub(r, this.rocket.r)), q };
+    this.debris.push({ id: this.debId++, kind, index, r: [...r], v: [...v], q: [...q] as Quat, w, mass, cdA, alive: true, label, release });
   }
 
-  private debrisStep(dt: number) {
+  private debrisStep(dt: number, count: number) {
     const env = this.cfg.env;
-    for (const d of this.debris) {
+    for (let i = 0; i < count; i++) {
+      const d = this.debris[i];
       if (!d.alive) continue;
       const acc = (r: Vec3, v: Vec3): Vec3 => {
         const g = gravityAccel(r, { j2: env.j2, j3j4: false });
@@ -1399,7 +1424,8 @@ export class MissionSim {
         thrustBody: S.thrustDir ? qRotateInv(S.q, S.thrustDir) : null,
       };
     }
-    const debris: DebrisSnap[] = this.debris.map((d) => ({ id: d.id, kind: d.kind, index: d.index, r: d.r, v: d.v, q: d.q, alive: d.alive, alt: norm(d.r) - R_EARTH }));
+    const debris: DebrisSnap[] = this.debris.map((d) => ({ id: d.id, kind: d.kind, index: d.index, r: d.r, v: d.v, q: d.q, alive: d.alive, alt: norm(d.r) - R_EARTH,
+      release: this.t - d.release.t < 90 ? d.release : undefined }));
     const stations: StationSnap[] = this.stations.map((s) => ({ id: s.id, name: s.name, lat: s.lat, lon: s.lon, el: s.el, az: s.az, range: s.range, visible: s.visible }));
     return {
       t: this.t, utcMs: this.utcMs, phase: this.phase, gmst: th, sunEci: unit(this.sunCache.sun), moonEci: this.sunCache.moon,

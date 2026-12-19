@@ -98,6 +98,7 @@ export class Store {
 
   private resetLocal() {
     this.frames = [];
+    this.tm = null;
     this.events = [];
     this.hist = [];
     this.track = [];
@@ -156,6 +157,8 @@ export class Store {
         this.warp = m.warp;
         this.effWarp = m.effWarp;
         this.running = m.running;
+        // 中止倒计时或重置后不能在旧任务和复位后的工位之间反向插值。
+        if (this.tm && tm.t < this.tm.t) this.frames = [];
         this.frames.push({ recv: performance.now(), tm });
         if (this.frames.length > 8) this.frames.shift();
         this.tm = tm;

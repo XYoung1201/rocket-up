@@ -86,6 +86,8 @@ export interface DebrisSnap {
   q: Quat;
   alive: boolean;
   alt: number;
+  /** 分离时的质点参考位置（箭体坐标，m）与姿态。渲染端用它把质点衔接到实际装配位置。 */
+  release?: { t: number; point: Vec3; q: Quat };
 }
 
 export interface RocketSnap {
@@ -204,9 +206,10 @@ export interface Telemetry {
 }
 
 export interface VehicleGeometry {
+  id: string;
   diameter: number;
   stages: { name: string; length: number; diameter: number; fuel: string; engines: number; solid: boolean; vacuum: boolean; flame: string; flameCore: string }[];
-  boosters: { count: number; length: number; diameter: number; fuel: string; solid: boolean; flame: string; flameCore: string } | null;
+  boosters: { count: number; engines: number; length: number; diameter: number; fuel: string; solid: boolean; flame: string; flameCore: string } | null;
   fairing: { length: number; diameter: number };
   satellite: { bus: Vec3; wingLength: number; wingWidth: number; wingCount: number };
 }

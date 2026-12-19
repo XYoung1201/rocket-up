@@ -32,6 +32,7 @@ button { cursor: pointer; }
 
 #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; outline: none; touch-action: none; cursor: grab; }
 #gl:active { cursor: grabbing; }
+body.ui-hidden #toasts, body.ui-hidden #banner, body.ui-hidden #vignette { display: none; }
 #vignette { position: fixed; inset: 0; pointer-events: none; background: radial-gradient(ellipse at 50% 46%, transparent 48%, rgba(1, 5, 18, 0.55) 100%); }
 body.ui-hidden #topbar, body.ui-hidden #rail, body.ui-hidden #flyout, body.ui-hidden #telemetry, body.ui-hidden #dock, body.ui-hidden #labels { opacity: 0; pointer-events: none; }
 #topbar, #rail, #flyout, #telemetry, #dock { transition: opacity 0.35s, transform 0.35s; }
@@ -134,6 +135,8 @@ select option { background: #0a1426; }
 .note.ok { color: #c9ffe9; border-color: rgba(95, 255, 196, 0.35); background: rgba(95, 255, 196, 0.07); }
 .note.bad { color: #ffd0d8; border-color: rgba(255, 94, 120, 0.4); background: rgba(255, 94, 120, 0.08); }
 .note b { color: #fff; }
+.seg:has([data-v="wide"]) { display: grid; grid-template-columns: repeat(3, 1fr); }
+.note a { color: #96dfff; text-underline-offset: 3px; }
 .spin { display: inline-block; width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--cyan); border-right-color: transparent; animation: spin 0.8s linear infinite; vertical-align: -1px; margin-right: 6px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .mnv { padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); margin: 6px 0; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 12px; }
@@ -230,3 +233,107 @@ body.dock-min { --dockH: 40px; }
 @media (max-width: 1050px) { .steps { display: none; } }
 
 input[type='datetime-local'] { color-scheme: dark; }
+
+/* 任务操作在配置和弹道图滚动时始终留在面板底部。 */
+.mission-actions {
+  position: sticky; z-index: 2; bottom: -14px; padding: 12px 14px 14px;
+  margin: 14px -14px -14px; background: rgba(10, 24, 44, .98);
+  border-top: 1px solid var(--line2); box-shadow: 0 -10px 18px rgba(4, 12, 29, .28);
+}
+.mission-actions .btn { letter-spacing: .04em; white-space: nowrap; padding-inline: 6px; }
+.mission-actions .go, #quickLaunch {
+  color: #24150a; border-color: #ffcd82; letter-spacing: .16em;
+  background: linear-gradient(#ffd18a, #ffa34a);
+}
+#quickLaunch, #smallHud { display: none; }
+#flyBody { overscroll-behavior: contain; }
+#rail { max-height: calc(100dvh - var(--top) - var(--dockH) - 34px); overflow-y: auto; }
+#rail button { flex-shrink: 0; }
+#banner { top: calc(var(--top) + 34px); padding: 12px 22px; max-width: min(78vw, 520px); }
+#banner h2 { font-size: 17px; margin-bottom: 2px; }
+#banner p { font-size: 12px; }
+#gl:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+@media (max-width: 1240px) {
+  #flyout { width: 326px; }
+  #telemetry { width: 287px; }
+  .seg button { padding-inline: 2px; }
+  #topbar { gap: 12px; }
+  #tmTabs button { padding-inline: 7px; }
+}
+@media (max-width: 1050px) {
+  .brand-text { display: block; }
+  .brand { margin-right: auto; }
+  #flyout:not(.hidden) ~ #telemetry { display: none; }
+}
+@media (max-height: 800px) {
+  :root { --dockH: clamp(128px, 21vh, 171px); --top: 55px; }
+  #rail { gap: 1px; }
+  #rail button { height: 49px; }
+  #flyout > header { padding-block: 8px; }
+  .mission-actions { padding-block: 9px; }
+}
+@media (max-width: 860px) {
+  .brand-text { display: none; }
+  .clock { margin-left: auto; }
+}
+@media (max-width: 759px), (max-height: 529px) {
+  :root { --top: 50px; --dockH: clamp(108px, 20vh, 160px); }
+  #topbar { gap: 7px; padding-inline: 7px; justify-content: space-between; }
+  #rail { left: 7px; width: 45px; padding: 4px; gap: 0; border-radius: 13px; }
+  #rail button { height: 46px; gap: 1px; }
+  #rail button span { font-size: 10px; }
+  #rail button i { font-size: 14px; }
+  #smallHud { display: flex; }
+  #flyout, #telemetry { left: 60px; width: min(368px, calc(100vw - 68px)); right: auto; }
+  #telemetry { display: none; }
+  body.hud-open #telemetry { display: flex; }
+  body.hud-open #smallHud { color: var(--cyan); }
+  #quickLaunch {
+    display: block; position: fixed; bottom: calc(var(--dockH) + 22px); right: 10px;
+    z-index: 9; min-width: 81px; padding: 10px 16px;
+  }
+  body.ui-hidden #quickLaunch, body:has(#flyout:not(.hidden)) #quickLaunch, body.hud-open #quickLaunch { display: none; }
+  #dock { left: 7px; right: 7px; bottom: 7px; }
+  #dockTabs { flex-wrap: wrap; padding: 4px 4px 0; }
+  #dockTabs button { font-size: 11px; padding-inline: 8px; }
+  #dockExtra { order: 2; max-width: 100%; overflow-x: auto; }
+  #dockExtra button { white-space: nowrap; }
+  .seg { flex-wrap: wrap; gap: 2px; }
+  .seg button { padding-inline: 3px; font-size: 11px; }
+  #flyBody { padding-inline: 10px; }
+  .mission-actions { margin-inline: -10px; padding-inline: 10px; }
+  .mission-actions .btn { font-size: 11px; }
+  .clock #met { font-size: 14px; white-space: nowrap; }
+  .timectl, .tools { gap: 4px; }
+  .timectl button, .tools button { height: 27px; width: 27px; }
+  .warp { min-width: 41px; }
+  .warp i { display: none; }
+  .warp b { font-size: 12px; }
+  .brand { margin-right: 0; }
+  .brand img { width: 31px; height: 31px; }
+  #banner { max-width: 90vw; width: 90vw; }
+  #toasts { width: 85vw; }
+}
+@media (max-width: 610px) {
+  .clock div + div, .brand-text { display: none; }
+  .clock { margin-left: 0; }
+  .tools .link { width: 6px; height: 6px; margin: 0; }
+}
+@media (max-width: 375px) { .brand { display: none; } }
+@media (max-height: 529px) {
+  .steps, .brand-text { display: none; }
+  :root { --dockH: 40px; }
+  #rail button { height: 35px; }
+  #rail button span { font-size: 9px; }
+  #flyout, #telemetry { max-height: calc(100dvh - var(--top) - 26px); }
+  #dock { z-index: 10; }
+  .mission-actions { padding-block: 6px; }
+}
+
+/* 当前事件只占一行，完整记录留在事件日志内。 */
+#toasts { max-width: 86vw; width: auto; top: calc(var(--top) + 7px); }
+.toast { max-width: min(82vw, 47ch); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; padding: 7px 14px; font-size: 12px; }
+body:has(#banner:not(.hidden)) #toasts { display: none; }
+@media (max-width: 759px), (max-height: 529px) {
+  .toast { padding: 5px 10px; font-size: 11px; }
+}

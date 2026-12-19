@@ -42,7 +42,8 @@ store.on('reset', () => {
   bannerShown = '';
   lastPhase = '';
   $('logList').replaceChildren();
-  world.setMode('pad');
+  $('toasts').replaceChildren();
+  $('banner').classList.add('hidden');
 });
 store.connect();
 
@@ -92,6 +93,25 @@ $('btnPlay').addEventListener('click', togglePlay);
 $('warpUp').addEventListener('click', () => stepWarp(1));
 $('warpDown').addEventListener('click', () => stepWarp(-1));
 $('btnHide').addEventListener('click', () => document.body.classList.toggle('ui-hidden'));
+$('smallHud').addEventListener('click', () => {
+  flyout.close();
+  document.body.classList.toggle('hud-open');
+});
+const quickLaunch = $<HTMLButtonElement>('quickLaunch');
+quickLaunch.addEventListener('click', () => {
+  if (lastPhase === 'COUNTDOWN') store.command({ cmd: 'scrub' });
+  else if (lastPhase === 'PRELAUNCH' && store.plan?.success && !store.planning) store.control('launch');
+});
+// 纯画面下轻触可唤回控件。旋转、双指缩放期间不触发。
+let touchStart: { x: number; y: number; id: number } | null = null;
+$('gl').addEventListener('pointerdown', (e) => {
+  touchStart = e.isPrimary ? { x: e.clientX, y: e.clientY, id: e.pointerId } : null;
+});
+$('gl').addEventListener('pointerup', (e) => {
+  if (touchStart?.id === e.pointerId && Math.hypot(e.clientX - touchStart.x, e.clientY - touchStart.y) < 4)
+    document.body.classList.remove('ui-hidden');
+  touchStart = null;
+});
 $('btnFull').addEventListener('click', toggleFull);
 function toggleFull() {
   if (document.fullscreenElement) void document.exitFullscreen();
@@ -100,10 +120,11 @@ function toggleFull() {
 
 /** 阶段切换时的相机自动编排与底部视图切换 */
 function onPhase(p: string, prev: string) {
+  quickLaunch.classList.toggle('hidden', p !== 'PRELAUNCH' && p !== 'COUNTDOWN');
+  quickLaunch.textContent = p === 'COUNTDOWN' ? '中止倒计时' : '发射';
   if (!prev) return;
-  if (p === 'ASCENT' && world.mode === 'pad') setTimeout(() => world.mode === 'pad' && world.setMode('chase'), 14000);
+  if (p === 'COUNTDOWN' && innerWidth < 760) flyout.close();
   if (p === 'ORBIT') {
-    world.setMode('sat');
     chartGroup = 'orbit';
     renderChartChips();
   }
@@ -116,8 +137,10 @@ function onPhase(p: string, prev: string) {
 
 /* ---------------- 键盘 ---------------- */
 addEventListener('keydown', (e) => {
-  const tag = (e.target as HTMLElement).tagName;
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  const el = e.target as HTMLElement;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (e.key !== 'Escape' && (el.isContentEditable || el.matches('select,textarea,input:not([type="checkbox"])'))) return;
+  if (e.key === ' ' && el.matches('input[type="checkbox"]')) return;
   switch (e.key) {
     case ' ':
       e.preventDefault();
@@ -141,9 +164,10 @@ addEventListener('keydown', (e) => {
       break;
     case 'l':
     case 'L':
-      if (lastPhase === 'PRELAUNCH') store.control('launch');
+      if (lastPhase === 'PRELAUNCH' && !store.planning && store.plan?.success) store.control('launch');
       break;
     case 'Escape':
+      document.body.classList.remove('ui-hidden','hud-open');
       flyout.close();
       break;
     case '1':
@@ -157,6 +181,12 @@ addEventListener('keydown', (e) => {
       break;
     case '4':
       world.setMode('orbit');
+      break;
+    case '5':
+      world.setMode('engine');
+      break;
+    case '6':
+      world.setMode('wide');
       break;
   }
 });
@@ -274,17 +304,15 @@ function logEvents(evts: SimEvent[]) {
 }
 store.on('events', () => logEvents(store.newEvents));
 
-let toastCount = 0;
 function toast(text: string, cls = '') {
   const box = $('toasts');
   const t = h('div', { class: `toast ${cls}`, text: text.length > 70 ? text.slice(0, 68) + '…' : text });
-  box.append(t);
-  toastCount++;
-  while (box.children.length > 4) box.firstElementChild!.remove();
+  box.replaceChildren(t);
   setTimeout(() => t.remove(), 4200);
 }
 
 let bannerShown = '';
+let bannerTimer: number | undefined;
 function banner(tm: Telemetry) {
   const r = tm.result;
   if (r.status === 'pending' || bannerShown === r.status + r.text) return;
@@ -292,7 +320,8 @@ function banner(tm: Telemetry) {
   const b = $('banner');
   b.className = `glass ${r.status === 'failed' ? 'fail' : 'success'}`;
   b.replaceChildren(h('h2', { text: r.status === 'success' ? '入轨成功' : r.status === 'partial' ? '非标称入轨' : '任务失败' }), h('p', { text: r.text }));
-  setTimeout(() => b.classList.add('hidden'), 6000);
+  clearTimeout(bannerTimer);
+  bannerTimer = window.setTimeout(() => b.classList.add('hidden'), 6000);
 }
 
 /* ---------------- 主循环 ---------------- */
@@ -316,6 +345,7 @@ function loop(now: number) {
   updateTop(tm);
   if (now - lastSlow > 100) {
     lastSlow = now;
+    quickLaunch.disabled = tm.phase === 'PRELAUNCH' && (store.planning || !store.plan?.success);
     card.update(tm);
     flyout.tick(tm);
     updateClock();
@@ -326,4 +356,4 @@ function loop(now: number) {
 requestAnimationFrame(loop);
 
 // 首次进入：打开任务面板，引导用户
-flyout.open('mission');
+if (innerWidth >= 760 && innerHeight >= 530) flyout.open('mission');

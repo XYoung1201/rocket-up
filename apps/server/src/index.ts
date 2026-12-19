@@ -23,6 +23,7 @@ const DIST = path.resolve(here, '../../web/dist');
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webp': 'image/webp',
   '.svg': 'image/svg+xml', '.json': 'application/json', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 function json(res: http.ServerResponse, code: number, body: unknown) {
@@ -89,6 +90,6 @@ wss.on('connection', (ws) => {
   ws.on('close', () => session.dispose());
 });
 
-server.listen(PORT, () => {
-  console.log(`🚀 Rocket Up 仿真服务已启动：http://localhost:${PORT}  (WebSocket /ws)`);
+server.listen({ port: PORT, host: process.env.ROCKET_UP_HOST }, () => {
+  console.log(`🚀 Rocket Up 仿真服务已启动：http://${process.env.ROCKET_UP_HOST ?? 'localhost'}:${PORT}  (WebSocket /ws)`);
 });

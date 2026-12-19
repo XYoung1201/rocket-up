@@ -1,143 +1,131 @@
-/**
- * 运载火箭程序化模型：按后端返回的构型（级数 / 直径 / 长度 / 发动机数 / 助推器 / 整流罩）实时生成，
- * 含发动机喷管、助推器、两瓣整流罩、涂装贴花与随环境压强膨胀的尾焰着色器。
- */
-import * as THREE from 'three';
-import type { VehicleGeometry } from '@rocket-up/core';
-import { canvasTex } from './util';
+/** 运载器局部建模系为 +Y 向前、−X 对应本体 +Y。所有尺寸来自当前任务构型。 */
+import * as T from 'three';
+import type { VehicleGeometry, DebrisSnap, RocketSnap } from '@rocket-up/core';
+import { Hardware, TAU, finish, radial, type XYZ } from './hardware';
+import { engineLayout } from './kinematics';
+import { Exhaust } from './exhaust';
+import { paint } from './livery';
+import { releaseGas } from './release';
 
-const NOZ0 = 2.6, NOZU = 3.2, NOZS = 1.8;
+type Stage = VehicleGeometry['stages'][number];
+type Motor = Stage | NonNullable<VehicleGeometry['boosters']>;
+const headroom = (s: Motor, i: number) => Math.min(s.length * 0.46, s.solid ? 1.5 : i === 0 ? 2.6 : 3.2);
 
-export interface PlumeHandle {
-  mesh: THREE.Group;
-  mats: THREE.ShaderMaterial[];
-  stage: number; // -1 = 助推器
-  solid: boolean;
-  baseRadius: number;
+function finishes() {
+  return {
+    white: finish(0xe8ecf0, 0.43, 0.08),
+    alloy: finish(0xb0bcc6, 0.3, 0.76),
+    steel: finish(0x63707d, 0.36, 0.69),
+    dark: finish(0x232e3b, 0.53, 0.37, { side: T.DoubleSide }),
+    carbon: finish(0x101724, 0.63, 0.19),
+    ceramic: finish(0xcab691, 0.71, 0.05, { side: T.BackSide }),
+    gold: finish(0xd8a44d, 0.37, 0.65),
+    red: finish(0xc33228, 0.53, 0.18),
+    bell: finish(0x514946, 0.39, 0.74),
+    liner: finish(0x502b1a, 0.65, 0.54, { side: T.BackSide }),
+  };
+}
+type Finishes = ReturnType<typeof finishes>;
+
+/** 钟形喷管、冷却箍、推力室、万向节和外接管线。出口在 y=0。 */
+function engine(h: Hardware, m: Finishes, x: number, z: number, r: number, height: number, solid: boolean) {
+  const length = height * (solid ? 0.77 : 0.65);
+  const yAt = (t: number) => length * t;
+  const rAt = (t: number) => r * (0.277 + 0.723 * (1 - t) ** 1.48);
+  const profile: [number, number][] = [];
+  for (let i = 0; i <= 14; i++) profile.push([rAt(i / 14), yAt(i / 14)]);
+  h.lathe(m.bell, [x, 0, z], profile, 40);
+  h.lathe(
+    m.liner,
+    [x, 0, z],
+    profile.map(([a, b]) => [a - r * 0.029, b]),
+    40,
+  );
+  for (const t of [0, 0.066, 0.21, 0.39, 0.58, 0.79, 0.94]) {
+    h.ring(t === 0 || t === 0.39 ? m.alloy : m.steel, [x, yAt(t), z], rAt(t) * 0.999, r * (t === 0 ? 0.034 : 0.018), 40);
+  }
+  h.cyl(m.carbon, [x, length, z], r * 0.27, 0.035);
+  h.cyl(m.steel, [x, length * 1.13, z], r * 0.31, length * 0.26, 24, r * 0.45);
+  h.ring(m.gold, [x, length * 1.08, z], r * 0.37, r * 0.066, 24);
+  if (solid) return;
+  h.cyl(m.bell, [x, height * 0.88, z], r * 0.44, height * 0.24, 24, r * 0.42);
+  for (let i = 0; i < 6; i++) {
+    const a = (TAU * i) / 6;
+    const at = (u: number, v: number): XYZ => [x + Math.cos(a) * u * r, v * height, z + Math.sin(a) * u * r];
+    h.rod(m.steel, at(0.46, 0.49), at(0.94, 0.94), r * 0.032);
+    h.pipe(i % 3 === 0 ? m.gold : m.alloy, [at(0.39, 0.65), at(0.55, 0.65), at(0.65, 0.74), at(0.66, 0.92)], r * 0.041, 6);
+  }
 }
 
-const plumeVS = `
-  #include <common>
-  #include <logdepthbuf_pars_vertex>
-  uniform float expand; uniform float len; uniform float r0;
-  varying float vT; varying vec3 vN; varying vec3 vV; varying vec2 vUv;
-  void main(){
-    vec3 p = position;
-    float t = clamp(-p.y, 0.0, 1.0);
-    // 海平面：近似柱形收束；真空：大幅膨胀
-    float prof = mix(1.0 + 0.35 * t - 0.25 * t * t, 1.0 + 9.0 * pow(t, 0.7), expand);
-    p.xz *= r0 * prof;
-    p.y *= len;
-    vT = t; vUv = uv;
-    vec4 mv = modelViewMatrix * vec4(p, 1.0);
-    vN = normalize(normalMatrix * normal);
-    vV = normalize(-mv.xyz);
-    gl_Position = projectionMatrix * mv;
-    #include <logdepthbuf_vertex>
-  }`;
-const plumeFS = `
-  #include <logdepthbuf_pars_fragment>
-  uniform vec3 c1; uniform vec3 c2; uniform float time; uniform float power; uniform float expand; uniform float core; uniform float diamonds;
-  varying float vT; varying vec3 vN; varying vec3 vV; varying vec2 vUv;
-  float hash(float n){ return fract(sin(n) * 43758.5453); }
-  float noise(vec2 x){ vec2 p = floor(x); vec2 f = fract(x); f = f*f*(3.0-2.0*f); float n = p.x + p.y*57.0;
-    return mix(mix(hash(n), hash(n+1.0), f.x), mix(hash(n+57.0), hash(n+58.0), f.x), f.y); }
-  void main(){
-    #include <logdepthbuf_fragment>
-    float edge = pow(abs(dot(normalize(vN), normalize(vV))), mix(1.3, 2.2, core));
-    float fall = pow(1.0 - vT, mix(1.6, 0.9, expand)) * smoothstep(0.0, 0.04, vT + 0.02);
-    float n = noise(vec2(vUv.x * 10.0, vT * 18.0 - time * 22.0)) * 0.5 + noise(vec2(vUv.x * 23.0, vT * 41.0 - time * 37.0)) * 0.5;
-    float md = diamonds * (1.0 - expand) * pow(max(0.0, sin(vT * 48.0)), 6.0) * (1.0 - vT) * 1.6;
-    vec3 col = mix(c1, c2, smoothstep(0.0, 0.5, vT + (1.0 - edge) * 0.4));
-    float a = edge * fall * (0.55 + 0.6 * n) * power * mix(1.0, 0.35, expand * (1.0 - core));
-    col += vec3(1.0, 0.95, 0.85) * md;
-    gl_FragColor = vec4(col * a * 1.8, a);
-  }`;
-
-function makePlumeMat(c1: string, c2: string, core: number, diamonds: number) {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      c1: { value: new THREE.Color(c1) }, c2: { value: new THREE.Color(c2) }, time: { value: 0 }, power: { value: 0 },
-      expand: { value: 0 }, len: { value: 20 }, r0: { value: 1 }, core: { value: core }, diamonds: { value: diamonds },
-    },
-    vertexShader: plumeVS,
-    fragmentShader: plumeFS,
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    side: THREE.DoubleSide,
-  });
+/** 圆柱上的电缆罩、检查口、卡箍和接缝。 */
+function tankDetail(hw: Hardware, m: Finishes, radius: number, bottom: number, length: number, booster: boolean, solid: boolean) {
+  const r = radius;
+  for (const f of solid ? [0.02, 0.24, 0.5, 0.76, 0.98] : [0.016, 0.58, 0.984]) {
+    const y = bottom + f * length;
+    hw.cyl(f === 0.58 ? m.white : m.alloy, [0, y, 0], r + 0.012, solid ? 0.082 : 0.057, 64, r + 0.012, true);
+    hw.ring(m.steel, [0, y - 0.038, 0], r + 0.006, 0.013, 64);
+  }
+  for (const a of booster ? [Math.PI] : [Math.PI * 0.5, -Math.PI * 0.5]) {
+    const w = r * (booster ? 0.12 : 0.158);
+    const at = (dy: number, dr = 0) => radial(a, r + dr, bottom + dy * length);
+    hw.box(m.white, at(0.5, 0.013), [w, length * 0.936, w * 0.6], a, 0.035);
+    hw.box(m.alloy, at(0.5, w * 0.35), [w * 0.5, length * 0.9, 0.018], a);
+    const count = Math.max(3, Math.ceil(length / 1.55));
+    for (let i = 0; i < count; i++) hw.box(m.steel, at(0.07 + (0.86 * i) / (count - 1), 0.025), [w + 0.017, 0.048, w * 0.64], a);
+  }
+  for (let i = 0; i < 4; i++) {
+    const a = Math.PI * 0.5 * i + 0.22;
+    const y = bottom + length * (booster ? 0.65 : 0.16);
+    const s = Math.min(r * 0.137, length * 0.058);
+    for (const [offset, diameter, mat] of [
+      [0.004, s, m.steel],
+      [0.018, s * 0.81, m.white],
+    ] as const) {
+      hw.cyl(mat, radial(a, r + offset, y), diameter, 0.026, 16).quaternion.setFromUnitVectors(
+        new T.Vector3(0, 1, 0),
+        new T.Vector3(...radial(a, 1, 0)),
+      );
+    }
+    hw.box(m.red, radial(a, r + 0.038, y), [s * 0.8, s * 0.18, 0.012], a);
+  }
 }
-const PLUME_GEO = (() => {
-  const g = new THREE.CylinderGeometry(1, 1, 1, 40, 48, true);
-  g.translate(0, -0.5, 0);
-  return g;
-})();
+
+function stabilizers(hw: Hardware, m: Finishes, r: number, b: number) {
+  const profile = new T.Shape();
+  profile.moveTo(0, 0);
+  profile.lineTo(r * 1.1, 0);
+  profile.lineTo(r * 1.04, r * 0.62);
+  profile.lineTo(0, r * 2.12);
+  profile.closePath();
+  for (let i = 0; i < 4; i++) {
+    const a = ((i + 0.5) * TAU) / 4;
+    const plate = new T.ExtrudeGeometry(profile, { depth: 0.055, bevelThickness: 0.018, bevelSize: 0.018, bevelSegments: 1 });
+    plate.translate(0, 0, -0.0275);
+    hw.add(plate, m.white, radial(a, r - 0.009, b), a - Math.PI / 2);
+    hw.box(m.steel, radial(a, r, b + r), [0.15, 2.09 * r, 0.095], a);
+  }
+}
 
 export class RocketModel {
-  root = new THREE.Group(); // 本体系（+X 箭头）
-  inner = new THREE.Group(); // 建模系（+Y 沿箭体）
-  stages: THREE.Group[] = [];
-  boosters: THREE.Group[] = [];
-  fairing: THREE.Group[] = [];
-  payloadMount = new THREE.Group();
-  plumes: PlumeHandle[] = [];
+  root = new T.Group();
+  inner = new T.Group();
+  stages: T.Group[] = [];
+  boosters: T.Group[] = [];
+  fairing: T.Group[] = [];
+  payloadMount = new T.Group();
+  plumes: { stage: number; jet: Exhaust }[] = [];
   stageBase: number[] = [];
   stageTop: number[] = [];
   height = 0;
-  geom: VehicleGeometry | null = null;
-  private mats: Record<string, THREE.Material> = {};
-  private decal: HTMLImageElement | null = null;
+  payloadCenter = 0;
+  fairingBase = 0;
+  geom!: VehicleGeometry;
+  private materials = finishes();
+  private centers = new Map<T.Group, T.Vector3>();
 
   constructor() {
-    this.inner.rotation.z = -Math.PI / 2; // +Y → +X
+    this.inner.rotation.z = -Math.PI / 2;
     this.root.add(this.inner);
-    const img = new Image();
-    img.src = '/textures/mission_decal.png';
-    img.onload = () => {
-      this.decal = img;
-      if (this.geom) this.build(this.geom);
-    };
-    this.mats = {
-      white: new THREE.MeshStandardMaterial({ color: 0xf2f4f7, roughness: 0.42, metalness: 0.05 }),
-      dark: new THREE.MeshStandardMaterial({ color: 0x1b1f27, roughness: 0.55, metalness: 0.3 }),
-      metal: new THREE.MeshStandardMaterial({ color: 0x8a8f99, roughness: 0.3, metalness: 0.9 }),
-      bell: new THREE.MeshStandardMaterial({ color: 0x3a3532, roughness: 0.35, metalness: 0.85, side: THREE.DoubleSide }),
-      copper: new THREE.MeshStandardMaterial({ color: 0xb87333, roughness: 0.3, metalness: 1, side: THREE.BackSide, emissive: 0x220800 }),
-      foam: new THREE.MeshStandardMaterial({ color: 0xd9822b, roughness: 0.8, metalness: 0 }),
-    };
-  }
-
-  private bodyTex(label: string, accent: string, foam: boolean) {
-    return canvasTex(1024, 512, (c, w, h) => {
-      c.fillStyle = foam ? '#d48230' : '#f3f5f8';
-      c.fillRect(0, 0, w, h);
-      if (foam) {
-        for (let i = 0; i < 3000; i++) {
-          c.fillStyle = `rgba(${120 + Math.random() * 60},${60 + Math.random() * 30},20,0.12)`;
-          c.fillRect(Math.random() * w, Math.random() * h, 3, 3);
-        }
-      }
-      // 面板线
-      c.strokeStyle = foam ? 'rgba(80,40,10,0.25)' : 'rgba(120,130,150,0.22)';
-      c.lineWidth = 1.5;
-      for (let y = 0; y < h; y += 64) { c.beginPath(); c.moveTo(0, y); c.lineTo(w, y); c.stroke(); }
-      for (let x = 0; x < w; x += 128) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, h); c.stroke(); }
-      // 竖排字样
-      c.save();
-      c.translate(w * 0.25, h * 0.5);
-      c.rotate(-Math.PI / 2);
-      c.font = 'bold 54px Bahnschrift, DIN Alternate, Arial';
-      c.fillStyle = foam ? '#2a1606' : '#0d2a5a';
-      c.textAlign = 'center';
-      c.fillText(label, 0, 18);
-      c.restore();
-      // 识别色带
-      c.fillStyle = accent;
-      c.fillRect(0, 6, w, 10);
-      c.fillRect(0, h - 16, w, 10);
-      if (this.decal) c.drawImage(this.decal, w * 0.68, h * 0.3, 160, 160);
-    });
   }
 
   build(g: VehicleGeometry) {
@@ -149,281 +137,254 @@ export class RocketModel {
     this.plumes = [];
     this.stageBase = [];
     this.stageTop = [];
-    const n = g.stages.length;
+    this.centers.clear();
+    this.materials = finishes();
+    const m = this.materials;
     let y = 0;
-    for (let i = 0; i < n; i++) {
+    const last = g.stages.length - 1;
+    for (let i = 0; i <= last; i++) {
       const s = g.stages[i];
-      const grp = new THREE.Group();
-      grp.name = `stage${i}`;
       const r = s.diameter / 2;
-      const noz = s.solid ? NOZS : i === 0 ? NOZ0 : NOZU;
-      const b = y;
-      this.stageBase.push(b);
-      const bodyLen = Math.max(2, s.length - noz);
-      const foam = s.fuel === 'hydrolox' && i === 0;
-      const tex = this.bodyTex(i === 0 ? 'ROCKET UP' : `${s.name}`, i === 0 ? '#e23b3b' : '#2f74ff', foam);
-      tex.wrapS = THREE.RepeatWrapping;
-      const bodyMat = new THREE.MeshStandardMaterial({ map: tex, roughness: foam ? 0.85 : 0.42, metalness: 0.05 });
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, bodyLen, 64, 1, true), bodyMat);
-      body.position.y = b + noz + bodyLen / 2;
-      grp.add(body);
-      // 发动机舱裙 / 底板
-      const skirt = new THREE.Mesh(new THREE.CylinderGeometry(r, r * (i === 0 ? 1.04 : 0.98), noz * 0.45, 64, 1, true), this.mats.dark);
-      skirt.position.y = b + noz - noz * 0.22;
-      grp.add(skirt);
-      const plate = new THREE.Mesh(new THREE.CircleGeometry(r * 0.99, 48), this.mats.dark);
-      plate.rotation.x = Math.PI / 2;
-      plate.position.y = b + noz * 0.55;
-      grp.add(plate);
-      // 加强环
-      for (const fy of [0.02, 0.5, 0.98]) {
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 1.002, 0.035, 6, 64), this.mats.metal);
-        ring.rotation.x = Math.PI / 2;
-        ring.position.y = b + noz + bodyLen * fy;
-        grp.add(ring);
-      }
-      // 电缆整流罩
-      const cable = new THREE.Mesh(new THREE.BoxGeometry(0.22, bodyLen * 0.92, 0.18), this.mats.white);
-      cable.position.set(r + 0.05, b + noz + bodyLen / 2, 0);
-      grp.add(cable);
-      // 发动机
-      const engR = Math.min(r * 0.42, (s.engines > 1 ? (r * 0.95) / (1 + Math.sqrt(s.engines)) : r * 0.55));
-      const exitR = s.solid ? r * 0.45 : i === 0 ? engR * 0.95 : r * 0.62;
-      const pos = layout(s.engines, r * (s.engines > 4 ? 0.62 : 0.5));
-      for (const [ex, ez] of pos) {
-        const e = makeEngine(exitR / (s.engines > 1 && i === 0 ? 1 : 1), noz * 0.9, this.mats);
-        e.position.set(ex, b, ez);
-        grp.add(e);
-      }
-      // 尾翼（一子级无助推器时）
-      if (i === 0 && !g.boosters) {
-        for (let k = 0; k < 4; k++) {
-          const fin = new THREE.Mesh(new THREE.BoxGeometry(0.08, 3.2, 1.6), this.mats.dark);
-          const a = (k / 4) * Math.PI * 2 + Math.PI / 4;
-          fin.position.set(Math.cos(a) * (r + 0.8), b + noz + 1.6, Math.sin(a) * (r + 0.8));
-          fin.rotation.y = -a;
-          grp.add(fin);
+      const h = headroom(s, i);
+      const L = s.length;
+      const hw = new Hardware();
+      const foam = i === 0 && s.fuel === 'hydrolox';
+      const skin = finish(0xffffff, foam ? 0.84 : 0.44, 0.055, {
+        map: paint(i === 0 ? 'core' : 'upper', r, L - h, g.id, i, foam),
+      });
+      hw.cyl(skin, [0, (L + h) / 2, 0], r, L - h, 80, r, true);
+      tankDetail(hw, m, r, h, L - h, false, s.solid);
+      if (!i && !g.boosters) stabilizers(hw, m, r, h * 0.7);
+      const jets = this.engines(hw, s, i, r, h, 0);
+
+      // 级间外壳属于下一级，变径段在上一级喷管外收口。
+      const next = g.stages[i + 1];
+      let top = L;
+      if (next) {
+        const h2 = headroom(next, i + 1) + 0.3;
+        const r2 = next.diameter / 2;
+        top += h2;
+        hw.cyl(m.dark, [0, L + h2 / 2, 0], r, h2, 80, r2, true);
+        hw.ring(m.alloy, [0, L, 0], r, 0.045, 80);
+        hw.ring(m.alloy, [0, top - 0.038, 0], r2, 0.04, 80);
+        for (let j = 0; j < 48; j++) {
+          const a = (j * TAU) / 48;
+          hw.rod(m.steel, radial(a, r + 0.003, L + 0.05), radial(a, r2 + 0.003, top - 0.05), 0.018, 5);
+          if (j % 4 === 0) hw.box(m.alloy, radial(a, r2 + 0.015, top - 0.123), [0.13, 0.18, 0.052], a);
+        }
+        for (const a of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) {
+          hw.box(m.carbon, radial(a, (r + r2) / 2 + 0.02, L + h2 * 0.5), [r * 0.33, h2 * 0.19, 0.052], a);
+          for (const j of [-1, 0, 1])
+            hw.box(m.steel, radial(a, (r + r2) / 2 + 0.052, L + h2 * (0.5 + 0.046 * j)), [r * 0.28, 0.037, 0.032], a);
         }
       }
-      // 级间段（属于下面级，包住上面级喷管）
-      let top = b + noz + bodyLen;
-      if (i < n - 1) {
-        const nu = g.stages[i + 1];
-        const nNoz = nu.solid ? NOZS : NOZU;
-        const r2 = nu.diameter / 2;
-        const inter = new THREE.Mesh(new THREE.CylinderGeometry(Math.max(r2, r * 0.999), r, nNoz + 0.3, 64, 1, true), new THREE.MeshStandardMaterial({ color: 0x222831, roughness: 0.6, metalness: 0.2, side: THREE.DoubleSide }));
-        inter.position.y = top + (nNoz + 0.3) / 2;
-        grp.add(inter);
-        y = top + 0.3;
-      } else {
-        // 末级顶部：载荷适配器
-        const pa = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.45, r, 0.9, 48), this.mats.metal);
-        pa.position.y = top + 0.45;
-        grp.add(pa);
-        this.payloadMount.position.set(0, top + 0.9, 0);
-        top += 0.9;
-        y = top;
-      }
-      this.stageTop.push(top);
-      this.inner.add(grp);
-      this.stages.push(grp);
-      // 尾焰
-      this.addPlume(grp, b, pos, exitR, i, s.solid, s.flame, s.flameCore, s.engines);
-    }
-    // 助推器
-    if (g.boosters) {
-      const bo = g.boosters;
-      const r0 = g.stages[0].diameter / 2;
-      const rb = bo.diameter / 2;
-      const tex = this.bodyTex('', '#e23b3b', false);
-      const m = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.45 });
-      for (let k = 0; k < bo.count; k++) {
-        const a = (k / bo.count) * Math.PI * 2 + Math.PI / 4;
-        const grp = new THREE.Group();
-        const L = bo.length;
-        const noz = bo.solid ? NOZS : NOZ0;
-        const cx = Math.cos(a) * (r0 + rb + 0.12), cz = Math.sin(a) * (r0 + rb + 0.12);
-        const body = new THREE.Mesh(new THREE.CylinderGeometry(rb, rb, L - noz, 48, 1, true), m);
-        body.position.set(cx, noz + (L - noz) / 2, cz);
-        grp.add(body);
-        const nose = new THREE.Mesh(new THREE.LatheGeometry(ogive(rb, rb * 2.6, 24), 48), this.mats.white);
-        nose.position.set(cx, L, cz);
-        grp.add(nose);
-        const sk = new THREE.Mesh(new THREE.CylinderGeometry(rb, rb * 1.08, noz * 0.5, 48, 1, true), this.mats.dark);
-        sk.position.set(cx, noz * 0.75, cz);
-        grp.add(sk);
-        // 连接支杆
-        for (const yy of [noz + 1.5, L - 3]) {
-          const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.4, 8), this.mats.metal);
-          strut.position.set(Math.cos(a) * (r0 + 0.1), yy, Math.sin(a) * (r0 + 0.1));
-          strut.rotation.z = Math.PI / 2;
-          strut.rotation.y = -a;
-          grp.add(strut);
+      hw.cyl(m.carbon, [0, L - 0.057, 0], r - 0.018, 0.11, 64);
+      hw.add(new T.SphereGeometry(r * 0.9, 40, 10, 0, TAU, 0, Math.PI / 2), m.steel, [0, L - 0.01, 0]).scale.y = 0.21;
+      if (i === last) {
+        const ring = Math.min(r * 0.71, Math.min(g.satellite.bus[1], g.satellite.bus[2]) * 0.45);
+        const H = Math.min(0.96, g.fairing.length * 0.156);
+        hw.cyl(m.dark, [0, L + H * 0.44, 0], r * 0.82, H * 0.88, 48, ring, true);
+        for (let j = 0; j < 16; j++) {
+          const a = (TAU * j) / 16;
+          hw.rod(m.alloy, radial(a, r * 0.81, L), radial(a, ring, L + H * 0.9), 0.028, 6);
         }
-        const pos = layout(bo.solid ? 1 : 2, rb * 0.45).map(([x, z]) => [x + cx, z + cz] as [number, number]);
-        const exitR = bo.solid ? rb * 0.55 : rb * 0.4;
-        for (const [ex, ez] of pos) {
-          const e = makeEngine(exitR, noz * 0.9, this.mats);
-          e.position.set(ex, 0, ez);
-          grp.add(e);
-        }
-        this.inner.add(grp);
-        this.boosters.push(grp);
-        this.addPlume(grp, 0, pos, exitR, -1, bo.solid, bo.flame, bo.flameCore, pos.length);
+        hw.ring(m.gold, [0, L + H * 0.89, 0], ring, 0.052);
+        hw.cyl(m.alloy, [0, L + H * 0.95, 0], ring, H * 0.1, 48, ring, true);
+        top = L + H;
+        this.fairingBase = y + L;
+        this.payloadMount.position.set(0, y + top, 0);
+        this.payloadCenter = y + top + g.satellite.bus[0] / 2 + 0.06;
       }
+      const group = hw.build(s.name);
+      group.position.y = y;
+      this.stageBase.push(y);
+      this.stageTop.push(y + top);
+      this.centers.set(group, new T.Vector3(0, y + top / 2, 0));
+      this.inner.add(group);
+      this.stages.push(group);
+      group.add(...jets);
+      y += L + 0.3;
     }
-    // 整流罩
-    const f = g.fairing;
-    const fr = f.diameter / 2;
-    const base = this.stageTop[n - 1] - 0.9;
-    const cylL = f.length * 0.5;
-    const pts: THREE.Vector2[] = [new THREE.Vector2(g.stages[n - 1].diameter / 2, 0), new THREE.Vector2(fr, 0.8), new THREE.Vector2(fr, cylL)];
-    for (const p of ogive(fr, f.length - cylL, 28)) pts.push(new THREE.Vector2(p.x, p.y + cylL));
-    const fTex = canvasTex(1024, 512, (c, w, h) => {
-      c.fillStyle = '#f5f7fa';
-      c.fillRect(0, 0, w, h);
-      c.fillStyle = '#0d2a5a';
-      c.font = 'bold 70px Bahnschrift, Arial';
-      c.textAlign = 'center';
-      c.fillText('ROCKET UP', w * 0.25, h * 0.55);
-      if (this.decal) c.drawImage(this.decal, w * 0.62, h * 0.18, 200, 200);
-      c.fillStyle = '#e23b3b';
-      c.fillRect(0, h - 40, w, 8);
-    });
-    for (let k = 0; k < 2; k++) {
-      const half = new THREE.Mesh(
-        new THREE.LatheGeometry(pts, 48, k * Math.PI, Math.PI),
-        new THREE.MeshStandardMaterial({ map: fTex, roughness: 0.38, metalness: 0.05, side: THREE.DoubleSide }),
-      );
-      half.position.y = base;
-      const grp = new THREE.Group();
-      grp.add(half);
-      this.inner.add(grp);
-      this.fairing.push(grp);
-    }
+    if (g.boosters) this.buildBoosters(g.boosters);
+    this.buildFairing(g.fairing, g.stages[last].diameter / 2);
     this.inner.add(this.payloadMount);
-    this.height = base + f.length;
+    this.height = this.fairingBase + g.fairing.length;
   }
 
-  private addPlume(parent: THREE.Group, b: number, pos: [number, number][], exitR: number, stage: number, solid: boolean, c1: string, c2: string, nEng: number) {
-    const grp = new THREE.Group();
-    const mats: THREE.ShaderMaterial[] = [];
-    // 每台发动机：外焰 + 内核
-    for (const [x, z] of pos) {
-      const outer = makePlumeMat(c2, c1, 0, solid ? 0 : 1);
-      const core = makePlumeMat('#ffffff', c2, 1, 0);
-      outer.uniforms.r0.value = exitR * 0.95;
-      core.uniforms.r0.value = exitR * 0.55;
-      const mo = new THREE.Mesh(PLUME_GEO, outer);
-      const mc = new THREE.Mesh(PLUME_GEO, core);
-      mo.position.set(x, b - 0.05, z);
-      mc.position.set(x, b - 0.05, z);
-      mo.frustumCulled = mc.frustumCulled = false;
-      grp.add(mo, mc);
-      mats.push(outer, core);
+  private engines(hw: Hardware, s: Motor, stage: number, r: number, h: number, seed: number) {
+    const m = this.materials;
+    const n = s.engines;
+    const { centers, exit } = engineLayout(n, r, stage > 0, s.solid);
+    const sk = stage > 0 ? r * 0.88 : r * 1.028;
+    const upper = stage > 0 ? r * 0.972 : r;
+    hw.cyl(m.dark, [0, h * 0.854, 0], sk, h * 0.292, 64, upper, true);
+    hw.cyl(m.steel, [0, h * 0.956, 0], r * 0.98, 0.048, 64);
+    hw.ring(m.alloy, [0, h * 0.71, 0], sk, 0.04, 64);
+    hw.ring(m.steel, [0, h * 0.941, 0], stage > 0 ? r * 0.923 : r, 0.04, 64);
+    for (let j = 0; j < 24; j++) {
+      const a = (j * TAU) / 24;
+      hw.rod(m.steel, radial(a, sk, h * 0.71), radial(a, upper, h * 0.981), r * 0.015, 6);
     }
-    parent.add(grp);
-    this.plumes.push({ mesh: grp, mats, stage, solid, baseRadius: exitR * Math.sqrt(nEng) });
+    return centers.map(([x, z], j) => {
+      engine(hw, m, x, z, exit, h, s.solid);
+      const len = Math.min(stage > 0 ? 17 : 41, exit * (s.solid ? 59 : stage > 0 ? 27 : 44));
+      const jet = new Exhaust(exit * 0.965, len, s.flame, s.flameCore, s.fuel, seed * 0.315 + j * 0.727);
+      jet.mesh.position.set(x, 0.019, z);
+      this.plumes.push({ stage, jet });
+      return jet.mesh;
+    });
   }
 
-  /** 更新部件显隐与尾焰 */
-  update(st: { stage: number; boosters: boolean; boostersBurning: boolean; fairing: boolean; engineOn: boolean; throttle: number; ambientP: number; payload: boolean; liftoff: boolean }, time: number) {
+  private buildBoosters(b: NonNullable<VehicleGeometry['boosters']>) {
+    const m = this.materials;
+    const r = b.diameter / 2;
+    const h = headroom(b, 0),
+      L = b.length;
+    const radialDistance = this.geom.stages[0].diameter / 2 + r + 0.21;
+    const skin = finish(0xffffff, 0.48, 0.06, { map: paint('booster', r, L - h, this.geom.id) });
+    for (let i = 0; i < b.count; i++) {
+      const hw = new Hardware();
+      hw.cyl(skin, [0, (L + h) / 2, 0], r, L - h, 56, r, true);
+      tankDetail(hw, m, r, h, L - h, true, b.solid);
+      const pts = ogive(r, 2.64 * r);
+      hw.lathe(m.white, [0, L, 0], pts, 56);
+      hw.ring(m.alloy, [0, L, 0], r, 0.038);
+      hw.ring(m.red, [0, L + r * 0.16, 0], r * 0.994, 0.029);
+      const jets = this.engines(hw, b, -1, r, h, i + 1);
+      for (const y of [h + 0.16 * L, L - 0.76 * r]) {
+        hw.box(m.steel, [0, y, -r], [0.48, 0.59, 0.2], 0, 0.035);
+        for (const dir of [-1, 1]) {
+          hw.rod(m.alloy, [0, y + dir * 0.25, -r], [0, y, -r - 0.23], 0.078);
+          hw.cyl(m.gold, [dir * 0.15, y, -r - 0.115], 0.082, 0.29, 12).rotation.x = Math.PI / 2;
+        }
+      }
+      const group = hw.build('助推器 ' + (i + 1));
+      const a = (TAU * i) / b.count - Math.PI / 4;
+      group.position.set(...radial(a, radialDistance, 0));
+      group.rotation.y = a;
+      group.add(...jets);
+      this.centers.set(group, group.position.clone().setY((L + 2.64 * r) / 2));
+      this.inner.add(group);
+      this.boosters.push(group);
+    }
+  }
+
+  private buildFairing(f: VehicleGeometry['fairing'], bottomRadius: number) {
+    const m = this.materials;
+    const r = f.diameter / 2,
+      L = f.length;
+    const shoulder = L * 0.118;
+    const barrel = L * 0.545;
+    const pts: [number, number][] = [
+      [bottomRadius, 0],
+      [bottomRadius + 0.006, 0.06],
+      [r - 0.012, shoulder - 0.035],
+      [r, shoulder],
+      [r, barrel - 0.05],
+      ...ogive(r, L - barrel).map(([x, y]): [number, number] => [x, y + barrel]),
+    ];
+    const skin = finish(0xffffff, 0.36, 0.065, { map: paint('fairing', r, L, this.geom.id) });
+    for (let i = 0; i < 2; i++) {
+      // 本体 +Y 是建模系 −X。第 0 瓣必须向 −X 打开，与后端分离速度同向。
+      const start = i === 0 ? Math.PI : 0;
+      const hw = new Hardware();
+      const surface = hw.lathe(skin, [0, 0, 0], pts, 48, start, Math.PI).geometry;
+      const { position, uv } = surface.attributes;
+      for (let k = 0; k < uv.count; k++) uv.setXY(k, (start / Math.PI + uv.getX(k)) * 0.5, position.getY(k) / L);
+      const inside: [number, number][] = pts.map(([x, y]) => [Math.max(0.001, x - 0.058), y]);
+      hw.lathe(m.ceramic, [0, 0, 0], inside, 48, start, Math.PI);
+      // 分瓣法兰、内框与声学衬层压条
+      for (const a of [start + 0.012, start + Math.PI - 0.012]) {
+        for (let j = 1; j < pts.length; j++) {
+          const [x0, y0] = pts[j - 1],
+            [x1, y1] = pts[j];
+          hw.rod(m.alloy, radial(a, x0 - 0.026, y0), radial(a, x1 - 0.026, y1), 0.037, 6);
+        }
+        for (let j = 0; j < 9; j++) {
+          const y = shoulder + 0.17 + (j * (barrel - shoulder - 0.34)) / 8;
+          hw.box(m.steel, radial(a, r - 0.075, y), [0.09, 0.12, 0.07], a);
+        }
+      }
+      for (const y of [shoulder, barrel * 0.61, barrel]) {
+        hw.lathe(
+          m.gold,
+          [0, y, 0],
+          [
+            [r - 0.055, 0],
+            [r - 0.11, 0.012],
+            [r - 0.11, 0.049],
+            [r - 0.055, 0.067],
+          ],
+          48,
+          start,
+          Math.PI,
+        );
+      }
+      for (let j = 1; j < 10; j++) {
+        const a = start + (j * Math.PI) / 10;
+        hw.rod(m.alloy, radial(a, r - 0.061, shoulder), radial(a, r - 0.061, barrel), 0.019, 5);
+        if (j % 3 === 0) hw.box(m.dark, radial(a, r + 0.002, shoulder + 0.19), [0.155, 0.056, 0.018], a);
+      }
+      const group = hw.build('整流罩 ' + (i ? 'B' : 'A'));
+      group.position.y = this.fairingBase;
+      this.centers.set(group, new T.Vector3((i ? 1 : -1) * r * 0.5, this.fairingBase + L * 0.46, 0));
+      this.inner.add(group);
+      this.fairing.push(group);
+    }
+  }
+
+  update(st: RocketSnap, t: number) {
     this.stages.forEach((g, i) => (g.visible = i >= st.stage));
     this.boosters.forEach((g) => (g.visible = st.boosters));
     this.fairing.forEach((g) => (g.visible = st.fairing));
-    const expand = THREE.MathUtils.clamp(1 - Math.pow(st.ambientP / 101325, 0.25), 0, 1);
-    for (const p of this.plumes) {
-      const on = p.stage === -1 ? st.boostersBurning : p.stage === st.stage && st.engineOn;
-      const power = on ? (p.stage === -1 ? 1 : Math.max(0.15, st.throttle)) : 0;
-      p.mesh.visible = power > 0.01;
-      for (let k = 0; k < p.mats.length; k++) {
-        const u = p.mats[k].uniforms;
-        u.time.value = time;
-        u.power.value = power * (p.solid ? 1.25 : 1);
-        u.expand.value = expand;
-        const isCore = k % 2 === 1;
-        const base = p.stage <= 0 ? 26 : 16;
-        u.len.value = (isCore ? base * 0.35 : base) * (0.6 + 0.4 * power) * (1 + expand * 1.8) * (p.solid ? 1.3 : 1);
-      }
+    const vacuum = T.MathUtils.clamp(1 - Math.pow(Math.max(st.ambientP, 0) / 101325, 0.275), 0, 1);
+    const frac = st.boosterProp / Math.max(1, st.boosterPropCap);
+    const boosterPower = st.boostersBurning ? (frac > 0.15 ? 1 + 0.08 * (frac - 0.5) : 0.35 + (0.65 * frac) / 0.15) : 0;
+    for (const { stage, jet } of this.plumes) {
+      const power = stage < 0 ? boosterPower : stage === st.stage && st.engineOn ? st.throttle : 0;
+      jet.update(power, vacuum, t);
     }
   }
 
-  /** 部件在建模系中的中心点（米），用于残骸 / 卫星接续位置 */
-  partCenter(kind: 'stage' | 'booster' | 'fairing' | 'payload', index: number): THREE.Vector3 {
-    const v = new THREE.Vector3();
-    if (kind === 'stage') v.set(0, (this.stageBase[index] + this.stageTop[index]) / 2, 0);
-    else if (kind === 'booster') {
-      const grp = this.boosters[index];
-      if (grp) new THREE.Box3().setFromObject(grp).getCenter(v), grp.parent?.worldToLocal(v);
-    } else if (kind === 'fairing') v.set(0, this.height - (this.geom?.fairing.length ?? 10) / 2, 0);
-    else v.copy(this.payloadMount.position);
-    return v;
+  private source(kind: DebrisSnap['kind'], index: number) {
+    return kind === 'booster' ? this.boosters[index] : kind === 'fairing' ? this.fairing[index] : this.stages[index];
   }
 
-  /** 克隆某个部件作为独立残骸模型（局部原点移到部件中心） */
-  cloneDebris(kind: 'booster' | 'stage' | 'fairing' | 'upper', index: number): THREE.Group {
-    const out = new THREE.Group();
-    const inner = new THREE.Group();
+  /** 返回本体坐标系中的转动中心，忽略尾焰和任何世界平移。 */
+  partCenter(kind: DebrisSnap['kind'], index: number) {
+    const p = this.centers.get(this.source(kind, index))!;
+    return new T.Vector3(p.y, -p.x, p.z);
+  }
+
+  /** 与箭体共享静态网格，残骸不复制运行中的发动机特效。 */
+  cloneDebris(kind: DebrisSnap['kind'], index: number, recent: boolean) {
+    const out = new T.Group();
+    const src = this.source(kind, index);
+    const copy = src.clone(false);
+    for (const child of src.children) {
+      if (child instanceof T.Mesh && !(child.material instanceof T.ShaderMaterial)) copy.add(child.clone());
+    }
+    copy.visible = true;
+    copy.position.sub(this.centers.get(src)!);
+    const gas = recent
+      ? releaseGas(this.geom, kind, index, kind === 'stage' ? this.stageTop[index] - this.stageBase[index] : 0)
+      : null;
+    if (gas) copy.add(gas);
+    const inner = new T.Group();
     inner.rotation.z = -Math.PI / 2;
+    inner.add(copy);
     out.add(inner);
-    let src: THREE.Group | undefined;
-    if (kind === 'booster') src = this.boosters[index];
-    else if (kind === 'stage' || kind === 'upper') src = this.stages[index];
-    else if (kind === 'fairing') src = this.fairing[index];
-    if (!src) return out;
-    const c = src.clone(true);
-    c.visible = true;
-    c.traverse((o) => {
-      if ((o as THREE.Mesh).material && ((o as THREE.Mesh).material as THREE.Material).type === 'ShaderMaterial') o.visible = false;
-    });
-    const box = new THREE.Box3().setFromObject(src);
-    const center = new THREE.Vector3();
-    box.getCenter(center);
-    src.parent!.worldToLocal(center);
-    c.position.sub(center);
-    inner.add(c);
-    return out;
+    return { obj: out, gas };
   }
 }
 
-function layout(n: number, ring: number): [number, number][] {
-  if (n <= 1) return [[0, 0]];
-  if (n === 2) return [[-ring * 0.8, 0], [ring * 0.8, 0]];
-  if (n === 4) return [[-ring * 0.75, -ring * 0.75], [ring * 0.75, -ring * 0.75], [-ring * 0.75, ring * 0.75], [ring * 0.75, ring * 0.75]].map(([a, b]) => [a * 0.95, b * 0.95]) as [number, number][];
-  const out: [number, number][] = [];
-  const outer = n === 9 ? 8 : n;
-  for (let k = 0; k < outer; k++) {
-    const a = (k / outer) * Math.PI * 2;
-    out.push([Math.cos(a) * ring, Math.sin(a) * ring]);
+function ogive(r: number, length: number): [number, number][] {
+  const rho = (r * r + length * length) / (2 * r);
+  const p: [number, number][] = [];
+  for (let i = 0; i < 32; i++) {
+    const y = (length * i) / 32;
+    p.push([Math.sqrt(Math.max(0, rho * rho - y * y)) + r - rho, y]);
   }
-  if (n === 9) out.push([0, 0]);
-  return out;
-}
-
-function ogive(r: number, len: number, seg: number): THREE.Vector2[] {
-  const pts: THREE.Vector2[] = [];
-  const rho = (r * r + len * len) / (2 * r);
-  for (let i = 0; i <= seg; i++) {
-    const y = (i / seg) * len;
-    const x = Math.sqrt(Math.max(0, rho * rho - y * y)) + r - rho;
-    pts.push(new THREE.Vector2(Math.max(0.001, x), y));
-  }
-  return pts;
-}
-
-function makeEngine(exitR: number, len: number, mats: Record<string, THREE.Material>) {
-  const g = new THREE.Group();
-  const pts: THREE.Vector2[] = [];
-  const throat = exitR * 0.32;
-  for (let i = 0; i <= 20; i++) {
-    const t = i / 20;
-    pts.push(new THREE.Vector2(throat + (exitR - throat) * Math.pow(1 - t, 1.7), t * len));
-  }
-  const bell = new THREE.Mesh(new THREE.LatheGeometry(pts, 40), mats.bell);
-  const inside = new THREE.Mesh(new THREE.LatheGeometry(pts.map((p) => new THREE.Vector2(p.x * 0.97, p.y)), 40), mats.copper);
-  g.add(bell, inside);
-  const ch = new THREE.Mesh(new THREE.CylinderGeometry(throat * 1.3, throat * 1.6, len * 0.35, 20), mats.metal);
-  ch.position.y = len * 1.05;
-  g.add(ch);
-  return g;
+  p.push([r * 0.025, length - 0.022 * r], [0, length]);
+  return p;
 }

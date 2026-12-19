@@ -268,7 +268,12 @@ function roundPath(p: number[][]) {
 /** 精简遥测（四舍五入，降低带宽） */
 function slim(tm: Telemetry): Telemetry {
   return JSON.parse(
-    JSON.stringify(tm, (_k, v) => (typeof v === 'number' ? (Math.abs(v) >= 1e5 ? Math.round(v * 10) / 10 : Number(v.toPrecision(7))) : v)),
+    // GMST 舍入至 7 位有效数会让工位相对火箭抖动数米。位置保留毫米级精度。
+    JSON.stringify(tm, (k, v) => {
+      if (k === 'gmst' || k === 't') return v;
+      if (k === 'r' && Array.isArray(v)) return round(v, 3);
+      return typeof v === 'number' ? (Math.abs(v) >= 1e5 ? Math.round(v * 10) / 10 : Number(v.toPrecision(7))) : v;
+    }),
   );
 }
 

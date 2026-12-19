@@ -9,6 +9,7 @@
 <body>
   <canvas id="gl"></canvas>
   <div id="vignette"></div>
+  <button id="quickLaunch" class="btn go hidden">发射</button>
 
   <!-- ============ 顶栏：品牌 / 任务阶段 / 时钟 / 时间控制 ============ -->
   <header id="topbar">
@@ -48,6 +49,7 @@
     <button data-panel="attitude"><i>✥</i><span>姿态</span></button>
     <button data-panel="env"><i>☼</i><span>环境</span></button>
     <button data-panel="view"><i>◫</i><span>视图</span></button>
+    <button id="smallHud"><i>▥</i><span>遥测</span></button>
   </nav>
   <section id="flyout" class="glass hidden">
     <header><h2 id="flyTitle"></h2><button id="flyClose" class="icon" title="收起（Esc）">✕</button></header>

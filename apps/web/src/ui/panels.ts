@@ -45,6 +45,8 @@ export class Flyout {
     else this.open(id);
   }
   open(id: string) {
+    if (this.cur !== id) this.body.scrollTop = 0;
+    document.body.classList.remove('hud-open');
     this.cur = id;
     this.rail.querySelectorAll<HTMLElement>('button[data-panel]').forEach((b) => b.classList.toggle('on', b.dataset.panel === id));
     this.el.classList.remove('hidden');
@@ -93,7 +95,7 @@ function missionPanel(): Panel {
   let sig = '';
   let chart: Chart | null = null;
   const planBox = h('div');
-  const actions = h('div', { class: 'row' });
+  const actions = h('div', { class: 'row mission-actions' });
 
   function planNote() {
     const p = store.plan;
@@ -109,7 +111,7 @@ function missionPanel(): Panel {
     actions.replaceChildren();
     const ph = store.tm?.phase ?? 'PRELAUNCH';
     if (ph === 'PRELAUNCH') {
-      const b = h('button', { class: 'btn go', text: store.planning ? '规划中…' : '发  射', disabled: store.planning || !store.plan?.success });
+      const b = h('button', { class: 'btn go', text: store.planning ? '规划中…' : '发射', title: '开始倒计时（L）', disabled: store.planning || !store.plan?.success });
       b.addEventListener('click', () => store.control('launch'));
       actions.append(b);
     } else if (ph === 'COUNTDOWN') {
@@ -184,7 +186,7 @@ function missionPanel(): Panel {
 
   function planView() {
     const p = store.plan;
-    const wrap = h('div', {}, planNote());
+    const wrap = h('div');
     if (p?.profile?.length) {
       const cv = h('canvas', { style: 'width:100%;height:190px;display:block;margin-top:8px' });
       wrap.append(group('预规划弹道剖面'), cv);
@@ -221,7 +223,7 @@ function missionPanel(): Panel {
         'div',
         {},
         seg([['config', '任务配置'], ['plan', '弹道规划']], sub, (v) => ((sub = v), show())),
-        sub === 'config' ? planBox : null,
+        planBox,
         content,
         actions,
       );
@@ -632,7 +634,7 @@ function viewPanel(world: World): Panel {
     title: '视图与显示',
     render() {
       const cam = seg(
-        [['pad', '发射场'], ['chase', '跟随'], ['sat', '卫星'], ['orbit', '轨道全景']] as [CamMode, string][],
+        [['pad', '发射场'], ['chase', '跟随'], ['sat', '卫星'], ['orbit', '轨道'], ['engine', '发动机'], ['wide', '远景']] as [CamMode, string][],
         world.mode,
         (m) => world.setMode(m),
       );
@@ -641,14 +643,16 @@ function viewPanel(world: World): Panel {
       return h(
         'div',
         {},
-        group('相机', cam, note('拖拽旋转 · 滚轮缩放。快捷键 1–4 切换相机。')),
+        group('相机', cam, note('数字键 1–6 切换机位。5 查看喷管，6 查看发射场与上升尾迹。拖动旋转，滚轮缩放，右键或 Shift 拖动调整构图，双击复位。')),
+        group('渲染', t('clouds', '云雾与气流', '喷水、体积烟云、热扰动和凝结云'),
+          t('shadows', '动态阴影'), t('bloom', '高光泛光'), t('digital', '数字地球', '切换为点阵地表')),
         group('轨迹', t('orbit', '预测轨道', '含 J2 的一圈预报'), t('trail', '飞行轨迹', '上升段 + 在轨历史')),
-        group('辅助', t('vectors', '指向矢量', '太阳 / 天底 / 地磁 / 推力 / 目标'), t('axes', '本体坐标轴'), t('target', '凝视目标连线'), t('labels', '屏幕标签'), t('debris', '残骸与分离体')),
-        group('画质', t('bloom', '泛光后处理')),
+        group('辅助', t('vectors', '指向矢量', '太阳 / 天底 / 地磁 / 推力 / 目标'), t('axes', '本体坐标轴'), t('target', '目标姿态轮廓'), t('labels', '屏幕标签'), t('debris', '残骸与分离体')),
         group(
           '快捷键',
           note('<b>空格</b> 暂停/继续 · <b>, .</b> 减速/加速 · <b>L</b> 发射 · <b>H</b> 隐藏界面 · <b>F</b> 全屏 · <b>Esc</b> 收起面板'),
         ),
+        note('地球纹理由 <a href="/textures/CREDITS.txt" target="_blank" rel="noopener">Solar System Scope 提供 · CC BY 4.0</a>'),
       );
     },
     update() {

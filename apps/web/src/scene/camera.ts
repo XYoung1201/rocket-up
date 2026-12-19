@@ -1,0 +1,338 @@
+import * as T from 'three';
+import type { RocketSnap, SatSnap } from '@rocket-up/core';
+import type { LaunchSite } from './pad';
+import type { RocketModel } from './rocket';
+import type { SatelliteModel } from './satellite';
+import { KM, eciDir } from './util';
+import { R } from './earth';
+import { ease } from './kinematics';
+
+export type CamMode = 'pad' | 'chase' | 'orbit' | 'sat' | 'engine' | 'wide';
+
+const clamp = T.MathUtils.clamp;
+const lerp = T.MathUtils.lerp;
+
+/** 构图区域保留顶栏、遥测卡和地图占用的空间，折叠面板后再归中。 */
+export class FlightCamera {
+  camera = new T.PerspectiveCamera(44, 1, 0.000025, 5e7);
+  mode: CamMode = 'pad';
+  focusPos = new T.Vector3();
+  az = 1.79;
+  el = 0.13;
+  dist = 0;
+  orbitDist = R * 3.42;
+  private orbitStart = true;
+  private manual = false;
+  private transfer: { t: number; offset: T.Vector3; dir: T.Vector3; distance: number } | null = null;
+  private zoom = 1;
+  private pan = 0;
+  private fitted = false;
+  private activeHeight = 0;
+  private activeCenter = 0;
+  private viewFrame = new T.Vector4();
+  private targetFrame = new T.Vector4();
+  private top = document.getElementById('topbar')!;
+  private dock = document.getElementById('dock')!;
+  private rail = document.getElementById('rail')!;
+  private flyout = document.getElementById('flyout')!;
+  private card = document.getElementById('telemetry')!;
+
+  constructor(canvas: HTMLCanvasElement) {
+    const points = new Map<number, T.Vector2>();
+    const end = (e: PointerEvent) => points.delete(e.pointerId);
+    canvas.addEventListener('pointerdown', (e) => {
+      points.set(e.pointerId, new T.Vector2(e.clientX, e.clientY));
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      const p = points.get(e.pointerId);
+      if (!p) return;
+      const dx = e.clientX - p.x,
+        dy = e.clientY - p.y;
+      if (Math.abs(dx) + Math.abs(dy) < 0.15) return;
+      if (points.size === 2) {
+        const other = Array.from(points.values()).find((other) => other !== p)!;
+        const before = p.distanceTo(other);
+        p.set(e.clientX, e.clientY);
+        this.adjustZoom(before / Math.max(2, p.distanceTo(other)));
+        return;
+      }
+      p.set(e.clientX, e.clientY);
+      if (this.mode === 'pad') this.setMode('chase');
+      this.manual = true;
+      this.transfer = null;
+      if (e.shiftKey || e.buttons === 2) {
+        const limit = Math.max(1, this.zoom) * 0.68;
+        this.pan = clamp(this.pan + (dy / Math.max(250, innerHeight)) * this.zoom, -limit, limit);
+      } else {
+        this.az -= dx * 0.005;
+        this.el = clamp(this.el + dy * 0.004, -1.47, 1.47);
+      }
+    });
+    for (const evt of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) canvas.addEventListener(evt, end);
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        this.adjustZoom(Math.exp(clamp(e.deltaY, -400, 400) * 0.00115));
+      },
+      { passive: false },
+    );
+    canvas.addEventListener('dblclick', () => this.setMode(this.mode));
+  }
+
+  protected resetCamera() {
+    this.setMode('pad');
+    this.fitted = false;
+    this.activeHeight = 0;
+    this.orbitStart = true;
+  }
+
+  private adjustZoom(k: number) {
+    this.manual = true;
+    this.transfer = null;
+    if (this.mode === 'orbit') this.orbitDist = clamp(this.orbitDist * k, R * 1.08, R * 60);
+    else {
+      this.zoom = clamp(this.zoom * k, 0.047, 220000);
+      const limit = Math.max(1, this.zoom) * 0.68;
+      this.pan = clamp(this.pan, -limit, limit);
+    }
+  }
+
+  setMode(m: CamMode) {
+    this.mode = m;
+    this.manual = false;
+    this.transfer = null;
+    this.zoom = 1;
+    this.dist = 0;
+    this.pan = 0;
+    if (m === 'orbit') {
+      this.orbitDist = R * 3.42;
+      this.orbitStart = true;
+    } else if (m === 'sat') {
+      this.az = 0.63;
+      this.el = 0.365;
+    } else if (m === 'engine') {
+      this.az = 0.83;
+      this.el = -0.34;
+    } else if (m === 'wide') {
+      this.az = 1.77;
+      this.el = 0.214;
+    } else {
+      this.az = 1.79;
+      this.el = 0.13;
+    }
+  }
+
+  /** 以载荷为参考保存分离前一帧的构图；切换浮动原点时不在 ECI 里追赶卫星。 */
+  protected releasePayload(sat: SatelliteModel, t: number) {
+    if (this.mode === 'orbit' || this.mode === 'sat') return;
+    const offset = this.focusPos.clone().sub(sat.root.getWorldPosition(new T.Vector3()));
+    const line = this.camera.position.clone().sub(this.focusPos);
+    const distance = line.length();
+    const follow = this.mode === 'chase' || this.mode === 'wide';
+    this.setMode('sat');
+    if (follow && distance > 0.0001 && distance < 0.22) this.transfer = { t, offset, dir: line.normalize(), distance };
+  }
+
+  private aperture(dt: number) {
+    const w = innerWidth,
+      h = innerHeight;
+    const hidden = document.body.classList.contains('ui-hidden');
+    const rect = this.targetFrame;
+    rect.set(0, 0, w, h);
+    if (!hidden) {
+      const l = this.flyout.classList.contains('hidden') ? this.rail : this.flyout;
+      const left = l.offsetWidth + l.offsetLeft + 8;
+      const right = this.card.offsetWidth ? this.card.offsetLeft - 8 : w;
+      if (right - left > Math.min(w * 0.25, 275)) {
+        rect.x = left;
+        rect.z = right;
+      }
+      rect.y = this.top.offsetHeight + 4;
+      rect.w = Math.max(h * 0.36, this.dock.offsetTop - 8);
+    }
+    this.viewFrame.lerp(rect, this.fitted ? 1 - Math.exp(-dt * 11) : 1);
+    this.fitted = true;
+    const f = this.viewFrame;
+    return { dx: (w - f.x - f.z) * 0.5, dy: (h - f.y - f.w) * 0.5, width: f.z - f.x, height: f.w - f.y };
+  }
+
+  protected follow(
+    site: LaunchSite,
+    rocket: RocketModel,
+    sat: SatelliteModel,
+    Rk: RocketSnap | null,
+    S: SatSnap | null,
+    center: T.Vector3,
+    dt: number,
+    t: number,
+    missionDt: number,
+    boosterAge: number,
+    fairingAge: number,
+  ) {
+    if (!Rk && !S) return;
+    const cam = this.camera;
+    const frame = this.aperture(dt);
+    const position = Rk ? rocket.root.position : sat.root.position;
+    const up = position.clone().sub(center).normalize();
+    const fwd = eciDir((Rk ?? S)!.v);
+    fwd.addScaledVector(up, -fwd.dot(up));
+    if (fwd.lengthSq() < 1e-7) fwd.set(up.z, 0, -up.x);
+    fwd.normalize();
+    const right = new T.Vector3().crossVectors(fwd, up).normalize();
+    const target = position.clone();
+    let viewHeight = frame.height;
+    let tangent = Math.tan(T.MathUtils.degToRad(22));
+    const dir = new T.Vector3();
+    const offset = (a: number, e: number) =>
+      dir
+        .copy(fwd)
+        .multiplyScalar(Math.cos(e) * Math.cos(a))
+        .addScaledVector(right, Math.cos(e) * Math.sin(a))
+        .addScaledVector(up, Math.sin(e));
+    cam.up.copy(up);
+    if (this.mode === 'pad' && t >= 11.5 && Rk) this.mode = 'chase';
+    const shipAxis = new T.Vector3(1, 0, 0).applyQuaternion(rocket.root.quaternion);
+    if (Rk) {
+      const low = rocket.stageBase[Rk.stage];
+      const high = Rk.fairing ? rocket.height : rocket.payloadCenter + sat.bus[0] / 2;
+      const k = this.activeHeight === 0 || missionDt < 0 ? 1 : 1 - Math.exp(-Math.max(0, missionDt) * 0.57);
+      this.activeCenter = lerp(this.activeCenter, (low + high) / 2, k);
+      this.activeHeight = lerp(this.activeHeight, high - low, k);
+    }
+    if (this.mode === 'orbit') {
+      if (this.orbitStart) {
+        const n = position.clone().sub(center).normalize();
+        this.az = Math.atan2(n.z, n.x) + 0.52;
+        this.el = clamp(Math.asin(n.y) + 0.135, -1.25, 1.25);
+        this.orbitStart = false;
+      }
+      const d = this.orbitDist;
+      cam.position
+        .set(Math.cos(this.el) * Math.cos(this.az) * d, Math.sin(this.el) * d, Math.cos(this.el) * Math.sin(this.az) * d)
+        .add(center);
+      cam.up.set(0, 1, 0);
+      target.copy(center);
+      viewHeight = Math.min(viewHeight, frame.width);
+    } else if (this.mode === 'wide' && Rk) {
+      // 远景机位从箭尖和工位的相对位置构图。穿云后沿着烟迹跟随，稀薄大气中拉回至分离体的尺度。
+      const height = this.activeHeight * KM;
+      const travel = position.distanceTo(site.frame.position);
+      const pullIn = ease(travel, 9, 38);
+      const tail = lerp(Math.min(travel, 5.4), height * 0.95, pullIn);
+      const back = site.frame.position.clone().sub(position).normalize();
+      back.lerp(shipAxis.clone().negate(), ease(travel, 3.5, 11)).normalize();
+      target.addScaledVector(shipAxis, this.activeCenter * KM + this.pan * (height + tail));
+      target.addScaledVector(back, tail * 0.435);
+      const fit = 1.64 * (height + tail) + height * 0.77;
+      if (!this.manual) {
+        this.el = 0.214 + 0.21 * ease(travel, 0.014, 0.54);
+        this.az = 1.77 + 0.43 * ease(travel, 0.05, 3.8);
+      }
+      cam.position.copy(target).addScaledVector(offset(this.az, this.el), Math.max(0.005, fit * this.zoom));
+      viewHeight = Math.min(viewHeight, frame.width * 1.26);
+    } else if (this.mode === 'engine' && Rk) {
+      const axisY = new T.Vector3(0, 1, 0).applyQuaternion(rocket.root.quaternion);
+      const axisZ = new T.Vector3(0, 0, 1).applyQuaternion(rocket.root.quaternion);
+      const s = rocket.geom.stages[Rk.stage];
+      const diameter = s.diameter + (Rk.boosters ? 2 * rocket.geom.boosters!.diameter : 0);
+      const lift = ease(t, 1.3, 4.3);
+      const el = this.el + (Rk.boosters ? 0.52 : 0.68) * (1 - lift);
+      const az = this.az - (Rk.boosters ? 0 : 1.1) * (1 - lift);
+      target.addScaledVector(shipAxis, (rocket.stageBase[Rk.stage] + diameter * (0.24 - 0.45 * lift + this.pan)) * KM);
+      dir
+        .copy(axisY)
+        .multiplyScalar(Math.cos(az) * Math.cos(el))
+        .addScaledVector(axisZ, Math.sin(az) * Math.cos(el))
+        .addScaledVector(shipAxis, Math.sin(el));
+      cam.up.copy(shipAxis);
+      const frameWidth = diameter * 1.92 + (Rk.boosters ? 0 : 3.28 * (1 - lift));
+      cam.position.copy(target).addScaledVector(dir, Math.max(0.62, frameWidth * this.zoom) * KM);
+    } else if (this.mode === 'engine' && S) {
+      // 载荷分离后，5 号机位固定在星体坐标系中，始终对准 −X 的轨控喷管。
+      const s = Math.min(...sat.bus) * 0.5;
+      const axis = new T.Vector3(1, 0, 0).applyQuaternion(sat.root.quaternion);
+      target.addScaledVector(axis, (-sat.bus[0] * 0.5 + s * (this.pan * 2 - 0.57)) * KM);
+      dir
+        .set(Math.sin(this.el), Math.cos(this.el) * Math.cos(this.az), Math.cos(this.el) * Math.sin(this.az))
+        .applyQuaternion(sat.root.quaternion);
+      cam.up.copy(axis);
+      cam.position.copy(target).addScaledVector(dir, Math.max(0.38, 3.54 * this.zoom) * s * KM);
+      viewHeight = Math.min(viewHeight, frame.width * 1.35);
+    } else if (this.mode === 'sat' || !Rk) {
+      const phase = S?.deploy ?? 0;
+      const body = Math.max(...sat.bus);
+      const span = sat.bus[1] + 1.2 + 2 * sat.wingLen;
+      const arm = ease(phase, 0.025, 0.98);
+      const fit = lerp(body * 3.36, span * 1.51, Math.sin(arm * Math.PI * 0.5));
+      const d = this.dist || Math.max(body * 0.94 * KM, fit * this.zoom * KM * (this.mode === 'wide' ? 2.26 : 1));
+      sat.root.getWorldPosition(target);
+      target.addScaledVector(up, this.pan * body * KM);
+      cam.position.copy(target).addScaledVector(offset(this.az, this.el), d);
+      if (this.transfer) {
+        const old = this.transfer;
+        const k = ease(t - old.t, 0, 5.2);
+        const turn = new T.Quaternion().setFromUnitVectors(old.dir, dir);
+        const from = old.dir.clone().applyQuaternion(new T.Quaternion().slerp(turn, k));
+        target.addScaledVector(old.offset, 1 - k);
+        cam.position.copy(target).addScaledVector(from, lerp(old.distance, d, k));
+        if (k === 1) this.transfer = null;
+      }
+      viewHeight = Math.min(viewHeight, frame.width * 1.05);
+    } else {
+      const H = rocket.height;
+      const active = this.activeHeight;
+      const exhaust = ease(t, -2, 3);
+      // 自动构图只在默认跟拍中生效。抛罩前改变视角以免两半罩沿视线互相遮挡。
+      const auto = !this.manual && !this.dist;
+      const booster = auto ? ease(boosterAge, 0, 1.98) * (1 - ease(boosterAge, 2.37, 5.69)) : 0;
+      const fairing = auto ? (Rk.fairing ? ease(Rk.alt, 88000, 105000) : 1 - ease(fairingAge, 1.74, 7.7)) : 0;
+      target.addScaledVector(
+        shipAxis,
+        (this.activeCenter + (this.pan - 0.154 * exhaust - 0.205 * booster + 0.123 * fairing) * active) * KM,
+      );
+      const d =
+        this.dist ||
+        Math.max(
+          rocket.geom.diameter * 0.75 * KM,
+          active * (1.86 + 0.21 * exhaust + 0.52 * booster - 0.31 * fairing) * KM * this.zoom,
+        );
+      cam.position.copy(target).addScaledVector(offset(this.az + 0.52 * fairing, this.el + 0.61 * fairing), d);
+      // 机位过渡用任务时间，暂停、快进和复位均不依赖定时器。
+      if (this.mode === 'pad') {
+        const k = ease(t, 1.75, 11.5);
+        const ground = site.enu.localToWorld(new T.Vector3(H * 0.48, H * 0.17, H * 1.55));
+        const padTarget = position.clone().addScaledVector(up, (0.46 + this.pan - 0.096 * ease(t, 0, 4.5)) * H * KM);
+        const west = new T.Vector3(-1, 0, 0).transformDirection(site.enu.matrixWorld);
+        padTarget.addScaledVector(west, H * 0.072 * KM * (1 - ease(t, 0, 8)));
+        const padDir = ground.clone().sub(padTarget);
+        const range = padDir.length();
+        const padHeight = H * KM * (1.415 + 0.176 * ease(t, 0, 5.5));
+        const angle = new T.Quaternion().setFromUnitVectors(padDir.normalize(), dir);
+        padDir.applyQuaternion(new T.Quaternion().slerp(angle, k));
+        target.lerp(padTarget, 1 - k);
+        cam.position.copy(target).addScaledVector(padDir, lerp(range, d, k));
+        tangent = lerp(padHeight * 0.5 * this.zoom, tangent * d, k) / Math.max(0.0001, cam.position.distanceTo(target));
+      } else {
+        const side = Math.sqrt(Math.max(0, 1 - shipAxis.dot(up) ** 2));
+        viewHeight = Math.min(viewHeight, frame.width / Math.max(0.17, side));
+      }
+    }
+    // 近地保护按椭球计算；在高海拔工位不使用赤道半径充当地面。
+    if (Rk && this.mode !== 'orbit' && Rk.alt < 4500) {
+      const minY = site.enu.worldToLocal(cam.position.clone());
+      if (minY.y < -4.2 && Math.hypot(minY.x, minY.z) < 500) {
+        minY.y = -4.2;
+        cam.position.copy(site.enu.localToWorld(minY));
+      }
+    }
+    this.focusPos.copy(target);
+    cam.lookAt(target);
+    cam.near = clamp(cam.position.distanceTo(target) * 0.0005, 0.000015, 0.8);
+    cam.fov = clamp(2 * T.MathUtils.radToDeg(Math.atan((tangent * innerHeight) / Math.max(36, viewHeight))), 0.35, 116);
+    cam.setViewOffset(innerWidth, innerHeight, frame.dx, frame.dy, innerWidth, innerHeight);
+    cam.updateMatrixWorld(true);
+  }
+}
