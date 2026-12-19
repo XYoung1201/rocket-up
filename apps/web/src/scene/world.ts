@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { CameraOutput } from './cameraOutput';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Telemetry, Vec3, DebrisSnap } from '@rocket-up/core';
 import { eciToEcef, norm } from '@rocket-up/core';
@@ -68,6 +68,7 @@ export class World extends FlightCamera {
   private exhaustTrail = new ExhaustTrail(this.clouds.texture);
   private engineLight = new THREE.PointLight(0xff8b36, 0, 0.022, 1.35);
   private labelsEl = document.getElementById('labels')!;
+  private lastCrop = new THREE.Vector4(-1, -1, -1, -1);
   private labelDivs = new Map<string, HTMLDivElement>();
   private previousTime: number | null = null;
   private satDetached = false;
@@ -96,7 +97,7 @@ export class World extends FlightCamera {
     this.composer.addPass(this.clouds);
     this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.34, 0.43, 1.2);
     this.composer.addPass(this.bloom);
-    this.composer.addPass(new OutputPass());
+    this.composer.addPass(new CameraOutput());
     this.earth = new EarthSystem(this.scene, this.renderer, this.clouds.texture);
     const pm = new THREE.PMREMGenerator(this.renderer);
     const studio = new RoomEnvironment();
@@ -114,15 +115,28 @@ export class World extends FlightCamera {
     for (const l of [this.orbitLine, this.ascentTrail, this.orbitTrail]) l.frustumCulled = false;
     this.scene.add(this.orbitLine, this.orbitTrail);
     this.earth.group.add(this.ascentTrail, this.exhaustTrail.mesh);
-    addEventListener('resize', () => this.resize());
-    this.resize();
   }
 
-  resize() {
-    this.renderer.setSize(innerWidth, innerHeight, false);
-    this.composer.setSize(innerWidth, innerHeight);
-    this.camera.aspect = innerWidth / innerHeight;
-    this.camera.updateProjectionMatrix();
+  private fitCanvas() {
+    const bounds = this.crop;
+    const ratio = Math.min(devicePixelRatio, 1.75);
+    const changed = ratio !== this.renderer.getPixelRatio();
+    if (!changed && this.lastCrop.equals(bounds)) return;
+    if (changed) {
+      this.renderer.setPixelRatio(ratio);
+      this.composer.setPixelRatio(ratio);
+    }
+    if (bounds.z !== this.lastCrop.z || bounds.w !== this.lastCrop.w) {
+      this.renderer.setSize(bounds.z, bounds.w, false);
+      this.composer.setSize(bounds.z, bounds.w);
+    }
+    for (const el of [this.renderer.domElement, this.labelsEl]) {
+      el.style.left = bounds.x + 'px';
+      el.style.top = bounds.y + 'px';
+      el.style.width = bounds.z + 'px';
+      el.style.height = bounds.w + 'px';
+    }
+    this.lastCrop.copy(bounds);
   }
 
   rebuild() {
@@ -244,11 +258,14 @@ export class World extends FlightCamera {
         const dusk = 1 - ease(sunDir.dot(center.clone().normalize().negate()), -0.09, 0.13);
         const start = ease(lift, 0, 22) * (1 - ease(lift, 270, 1300));
         light.position.set(h - 2.6 - start * 4.85, 0, 0);
-        light.distance = 0.022 + start * (0.036 + 0.13 * dusk);
+        const contact = (1 - ease(lift, 4, 52)) * (R.stage === 0 ? 1 : 0);
+        const surge = 1 + 0.54 * Math.exp(-Math.pow((t - 0.14) / 0.18, 2)) + 0.36 * Math.exp(-Math.pow((t + 2.58) / 0.21, 2));
+        light.distance = 0.024 + contact * 0.035 + start * (0.047 + 0.13 * dusk);
         rk.root.localToWorld(this.engineLight.position);
-        this.engineLight.color.set(rk.geom.stages[R.stage].fuel === 'hydrolox' && !R.boostersBurning ? 0x91bfff : 0xff8333);
+        this.engineLight.color.set(rk.geom.stages[R.stage].fuel === 'hydrolox' && !R.boostersBurning ? 0x91bfff : 0xff953f);
         // 场景长度单位为 km。点光源在 0.01 的衰减下界内仍需保持足够的反照。
-        this.engineLight.intensity = 0.028 * R.throttle * (1 + 0.095 * Math.sin(t * 57)) * (R.boostersBurning ? 1.87 : 1);
+        this.engineLight.intensity =
+          (0.037 + 0.045 * contact) * R.throttle * (1 + 0.073 * Math.sin(t * 57)) * (R.boostersBurning ? 1.93 : 1) * surge;
       }
     }
     if (S) {
@@ -277,6 +294,7 @@ export class World extends FlightCamera {
     const padTime = tm.phase === 'PRELAUNCH' ? Math.min(t, -30) : t;
     this.site.update(center, gmst, sunDir, padTime, t + this.idle, this.opts.clouds, R?.engineOn ? R.throttle : 0, lift);
     this.follow(this.site, rk, sat, R, S, center, dtReal, t, delta, age('booster'), age('fairing'));
+    this.fitCanvas();
     this.site.setRange(this.camera);
     const camAlt = cameraAltitude(this.camera.position, center);
     this.updateDebris(tm.debris, b, a, f, focus, t);
@@ -320,9 +338,14 @@ export class World extends FlightCamera {
     this.clouds.enabled &&= this.opts.clouds;
     this.bloom.enabled = this.opts.bloom;
     this.bloom.threshold = 1.64;
-    this.bloom.strength = (this.mode === 'engine' ? 0.23 : 0.293) - 0.04 * ease(camAlt, 13, 85);
-    this.renderer.toneMappingExposure = THREE.MathUtils.lerp(0.86, 0.98, ease(camAlt, 7, 48));
-    this.composer.render();
+    const flare = R?.engineOn && this.mode !== 'orbit' && this.mode !== 'sat' ? R.throttle * (1 - ease(camAlt, 15, 67)) : 0;
+    const amber = flare * (R && rk.geom.stages[R.stage].fuel === 'hydrolox' && !R.boostersBurning ? 0 : 1);
+    for (const tint of this.bloom.bloomTintColors) tint.set(1, 1 - 0.39 * amber, 1 - 0.81 * amber);
+    this.bloom.strength = (this.mode === 'engine' ? 0.164 : 0.267) - 0.04 * ease(camAlt, 13, 85);
+    this.renderer.toneMappingExposure =
+      THREE.MathUtils.lerp(0.86, 0.98, ease(camAlt, 7, 48)) * (1 - flare * (this.mode === 'engine' ? 0.241 : 0.115));
+    // 数据面板占满取景框时仍同步轨迹与姿态，省去完全被遮挡的 GPU 绘制。
+    if (!document.body.classList.contains('big-dock')) this.composer.render();
     this.updateLabels(tm, center);
   }
 
@@ -441,16 +464,16 @@ export class World extends FlightCamera {
       }
       const blocked = planetOccludes(this.camera.position, w.pos, center);
       const p = w.pos.project(this.camera);
-      const x = (p.x + 1) * 0.5 * innerWidth,
-        y = (1 - p.y) * 0.5 * innerHeight;
+      const x = (p.x + 1) * 0.5 * this.crop.z,
+        y = (1 - p.y) * 0.5 * this.crop.w;
       if (
         blocked ||
         p.z > 1 ||
         p.z < -1 ||
         x < 0 ||
-        x > innerWidth ||
+        x > this.crop.z ||
         y < 0 ||
-        y > innerHeight ||
+        y > this.crop.w ||
         placed.some((q) => Math.abs(q.x - x) < 72 && Math.abs(q.y - y) < 20)
       ) {
         div.style.display = 'none';

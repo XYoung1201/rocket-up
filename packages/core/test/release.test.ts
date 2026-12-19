@@ -10,6 +10,23 @@ const mission = (index = 0) =>
   });
 
 describe('发射和分离的时空连续性', () => {
+  it('跨步推进不提前记录撤臂、喷水和点火，短倒计时启动点也只记录一次', () => {
+    for (const duration of [5, 10, 30, 120]) {
+      const sim = new MissionSim({ ...defaultMissionConfig(), countdown: duration, kickDeg: 4.2 });
+      sim.command({ cmd: 'launch' });
+      while (sim.t < 0) sim.advance(Math.min(0.193, -sim.t));
+      for (const [key, at] of [
+        ['arms', -10],
+        ['water', -5],
+        ['ignite', -3],
+        ['liftoff', 0],
+      ] as const) {
+        const entries = sim.events.filter((e) => e.key === key);
+        expect(entries.map((e) => e.t)).toEqual(at < -duration ? [] : [at]);
+      }
+    }
+  });
+
   it('点火后中止倒计时，立刻回到初始地固位置，发动机重新熄火', () => {
     const sim = mission();
     const initial = sim.telemetry().rocket!;

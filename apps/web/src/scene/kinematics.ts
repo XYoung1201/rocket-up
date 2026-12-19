@@ -38,3 +38,8 @@ export function arrayJoints(length: number, deploy: number, side: number) {
   }
   return { points, angle };
 }
+
+/** 单芯级台面较窄，中央需要为锁紧臂留位。几何喷头与粒子源共用这组横坐标。 */
+export function waterOutlets(opening: number, boosters: boolean) {
+  return boosters ? [-2, -1, 0, 1, 2].map((j) => j * opening * 0.297) : [-1.27, -0.83, 0.83, 1.27];
+}

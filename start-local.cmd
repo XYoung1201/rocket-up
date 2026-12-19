@@ -7,12 +7,22 @@ if errorlevel 1 (
 )
 node.exe -e "process.exit(Number(process.versions.node.split('.')[0])>=20?0:1)" >nul 2>nul
 if errorlevel 1 (
-  echo Please install Node.js 20 or newer with npm, then try again.
+  echo Please install Node.js 20 or newer, then try again.
   goto failed
+)
+if exist "apps\server\dist\index.mjs" (
+  node.exe scripts/start-local.mjs %*
+  if errorlevel 1 goto failed
+  exit /b 0
 )
 if not exist "node_modules\tsx\package.json" (
   if exist "node_modules\" (
     echo The local dependencies are incomplete. Run npm install in this folder.
+    goto failed
+  )
+  where.exe npm.cmd >nul 2>nul
+  if errorlevel 1 (
+    echo Source checkout requires npm. Install Node.js with npm or use the offline build.
     goto failed
   )
   call npm.cmd ci

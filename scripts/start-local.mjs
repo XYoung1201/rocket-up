@@ -1,5 +1,6 @@
 /** Windows 本地启动器。复用已有的 Rocket Up 服务，避免重复监听同一个端口。 */
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const port = Number(process.env.PORT ?? 8787);
@@ -20,7 +21,8 @@ async function running() {
 
 if (!(await running())) {
   process.env.ROCKET_UP_HOST = '127.0.0.1';
-  await import('../apps/server/src/index.ts');
+  const server = new URL('../apps/server/dist/index.mjs', import.meta.url);
+  await import(existsSync(server) ? server.href : '../apps/server/src/index.ts');
   for (let i = 0; i < 20 && !(await running()); i++) await delay(150);
   if (!(await running())) throw new Error('启动失败，请检查端口和前端构建');
   console.log('保持此窗口开启。按 Ctrl+C 停止本地仿真。');

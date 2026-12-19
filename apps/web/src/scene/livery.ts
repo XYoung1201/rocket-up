@@ -7,7 +7,7 @@ const red = '#cf2537';
 const blue = '#0963b8';
 type Part = 'core' | 'upper' | 'booster' | 'fairing';
 const patch = new Image();
-patch.src = '/textures/mission_decal.png';
+patch.src = '/logo.png';
 
 /** 在实际展开尺寸（m）上排版，柱体与整流罩均按轴向高度取 v，避免文字随长径比变形。 */
 export function paint(part: Part, radius: number, length: number, id: string, stage = 0, foam = false) {
@@ -74,7 +74,7 @@ export function paint(part: Part, radius: number, length: number, id: string, st
       band(h * 0.913, h * 0.024, navy);
       band(h * 0.938, h * 0.012, blue);
       for (const u of [0.1, 0.6]) {
-        text('ROCKET UP', u * w, h * 0.846, radius * 0.136, navy);
+        text('ROCKET UP', u * w, h * 0.852, radius * 0.147, navy);
         for (const side of [-1, 1]) {
           c.fillStyle = navy;
           c.fillRect((u + side * 0.135) * w - 0.06, h * 0.87, 0.12, h * 0.04);
@@ -139,14 +139,13 @@ export function paint(part: Part, radius: number, length: number, id: string, st
   if (part === 'fairing') {
     const stamp = () => {
       const c = (tex.image as HTMLCanvasElement).getContext('2d')!;
-      const d = Math.min(radius * 1.04, h * 0.227);
-      for (const u of [0.1, 0.6]) {
+      const d = Math.min(radius * 1.63, h * 0.289);
+      // 柱面横向略作补偿，跨越接缝的一小段从另一端继续绘制。
+      const span = 2 * radius * Math.asin(d / (2 * radius));
+      for (const u of [0.1, 0.6, 1.1]) {
         c.save();
-        c.translate(u * w, h * 0.686);
-        c.beginPath();
-        c.arc(0, 0, d / 2, 0, TAU);
-        c.clip();
-        c.drawImage(patch, -d / 2, -d / 2, d, d);
+        c.translate(u * w, h * 0.674);
+        c.drawImage(patch, -span / 2, -d / 2, span, d);
         c.restore();
       }
       tex.needsUpdate = true;

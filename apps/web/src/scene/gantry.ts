@@ -2,6 +2,7 @@
 import * as T from 'three';
 import type { VehicleGeometry } from '@rocket-up/core';
 import { canvasTex } from './util';
+import { waterOutlets } from './kinematics';
 import { Hardware, finish, TAU, radial, type XYZ } from './hardware';
 import { launchDeck, pouredConcrete } from './surfaces';
 
@@ -163,8 +164,17 @@ export function tower(m: PadPalette, H: number, g: VehicleGeometry) {
     }
   hw.box(m.ivory, [-2.11, (top + base) / 2, 0], [3.25, top - base, 7.4]);
   hw.box(m.white, [-2.38, (top + base) / 2, w + 0.01], [3.065, top - base, 0.46]);
-  const signHeight = Math.min(H * 0.38, 13.3);
-  hw.add(new T.PlaneGeometry(signHeight / 4, signHeight), towerInsignia(), [-2.31, H * 0.668, w + 0.31]);
+  const signHeight = Math.min(H * 0.31, 12.4);
+  const badge = Math.min(H * 0.114, 3.84);
+  const panelY = 0.605 * H;
+  hw.add(new T.PlaneGeometry(signHeight / 4, signHeight), towerInsignia(), [-2.31, panelY, w + 0.41]);
+  const decal = new T.TextureLoader().load('/logo.png');
+  decal.colorSpace = T.SRGBColorSpace;
+  decal.anisotropy = 8;
+  const sign = finish(0xffffff, 0.63, 0.045, { map: decal, emissiveMap: decal, emissive: 0xffffff, emissiveIntensity: 0.28 });
+  const center = panelY + (signHeight + badge) / 2 + 0.23;
+  hw.box(m.steel, [-2.31, center, w + 0.481], [badge + 0.164, badge + 0.164, 0.185]);
+  hw.add(new T.PlaneGeometry(badge, badge), sign, [-2.31, center, w + 0.58]);
   for (let k = 0; k < levels; k++) {
     const y = base + k * gap;
     const l = y + gap;
@@ -318,8 +328,7 @@ export function launchTable(m: PadPalette, g: VehicleGeometry) {
       }
     }
     for (const z of [opening + 1.53, opening + 1.7]) hw.rod(m.alloy, [-17.75, -5.84, i * z], [17.75, -5.84, i * z], 0.068);
-    for (let j = -2; j <= 2; j++) {
-      const x = j * opening * 0.297;
+    for (const x of waterOutlets(opening, !!g.boosters)) {
       hw.pipe(
         m.alloy,
         [
@@ -331,7 +340,16 @@ export function launchTable(m: PadPalette, g: VehicleGeometry) {
         ],
         0.114,
       );
-      hw.rod(m.red, [x, 0.18, i * (edge - 0.83)], [x, 0.21, i * (edge - 1.31)], 0.157, 12);
+      hw.rod(m.red, [x, 0.18, i * (edge - 0.83)], [x, 0.21, i * (edge - 1.31)], 0.157, 20);
+      for (const d of [0.84, 0.896, 1.213, 1.282]) {
+        const y = 0.18 + (d - 0.83) * 0.063;
+        hw.rod(m.steel, [x, y, i * (edge - d)], [x, y, i * (edge - d - 0.027)], 0.174, 20);
+      }
+      hw.rod(m.black, [x, 0.21, i * (edge - 1.31)], [x, 0.21, i * (edge - 1.323)], 0.133, 20);
+      for (const d of [0.227, 0.676]) {
+        hw.rod(m.steel, [x, 0.178, i * (edge - d + 0.026)], [x, 0.178, i * (edge - d - 0.026)], 0.145, 16);
+        hw.box(m.dark, [x, -0.096, i * (edge - d)], [0.267, 0.367, 0.066]);
+      }
     }
     // V 形耐热导流板
     const slope = hw.box(m.steel, [i * 2.04, -5.72, 0], [6.03, 0.22, 2 * opening - 0.19]);
@@ -348,32 +366,87 @@ export function launchTable(m: PadPalette, g: VehicleGeometry) {
     }
   }
   hw.cyl(m.black, [0, -3.64, 0], 0.18, 2 * opening, 16).rotation.x = Math.PI / 2;
-  // 四组支座，解锁后向外转落。
-  const reach = g.boosters ? r + g.boosters.diameter + 0.15 : r;
+  // 承力梁的外端埋入台面，内端止于喷管外沿之外。单芯级和捆绑构型共用铰链。
+  const motor = g.boosters ?? g.stages[0];
+  const roll = g.boosters ? Math.PI / 4 : 0;
+  const reach = g.boosters ? r + g.boosters.diameter + 0.21 : r;
+  const base = reach + 0.94,
+    pivot = 0.29;
+  const span = Math.max(0.78, opening / Math.cos(roll) - base + 1.13);
+  const depth = span + 0.39;
+  const pedestal = new Hardware();
+  pedestal.box(m.dark, [0, -0.48, span - depth / 2], [1.02, 0.94, depth], 0, 0.052);
+  pedestal.box(m.steel, [0, -0.122, span - depth / 2], [1.18, 0.296, depth + 0.04], 0, 0.023);
+  pedestal.box(m.black, [0, 0.052, 0.048], [1.04, 0.066, 0.77], 0, 0.024);
+  pedestal.add(new T.PlaneGeometry(0.961, 0.103), stripe, [0, -0.133, span + 0.024]);
+  pedestal.rod(m.steel, [-0.59, pivot, 0], [0.59, pivot, 0], 0.138, 24);
+  for (const side of [-1, 1]) {
+    const x = 0.407 * side;
+    pedestal.box(m.red, [x, 0.178, 0], [0.155, 0.26, 0.52], 0, 0.024);
+    pedestal.rod(m.red, [x - side * 0.078, pivot, 0], [x + side * 0.078, pivot, 0], 0.22, 24);
+    pedestal.rod(m.alloy, [x + side * 0.081, pivot, 0], [x + side * 0.132, pivot, 0], 0.163, 20);
+    pedestal.rod(m.dark, [side * 0.55, pivot, 0], [side * 0.613, pivot, 0], 0.104, 16);
+    pedestal.rod(m.alloy, [side * 0.614, pivot, 0], [side * 0.657, pivot, 0], 0.071, 6);
+    for (const z of [-0.283, 0.282, 0.84 * span]) {
+      pedestal.cyl(m.dark, [x, 0.043, z], 0.062, 0.05, 12);
+      pedestal.cyl(m.alloy, [x, 0.091, z], 0.042, 0.077, 6);
+    }
+    // 主梁的侧向加强板、液压管和接头。
+    for (let j = 0; j < 4; j++) {
+      const z = -0.194 + j * depth * 0.271;
+      pedestal.box(m.steel, [side * 0.525, -0.527, z], [0.065, 0.627, 0.051]);
+    }
+    pedestal.pipe(
+      m.black,
+      [
+        [side * 0.515, 0.141, 0.027],
+        [side * 0.594, 0.054, 0.247],
+        [side * 0.484, 0.078, 0.508],
+        [side * 0.362, 0.081, 0.641],
+        [side * 0.28, -0.457, span + 0.06],
+      ],
+      0.029,
+      6,
+    );
+    pedestal.cyl(m.gold, [side * 0.35, 0.07, 0.671], 0.051, 0.064, 6);
+  }
+  const support = pedestal.build('支座与承力梁');
+  const head = new Hardware();
+  const lift = motor.solid ? 0.919 : 1.73;
+  head.rod(m.red, [-0.314, 0, 0], [0.314, 0, 0], 0.182, 20);
+  head.rod(m.dark, [0, 0, 0], [0, lift, -0.91], 0.145, 12);
+  for (const d of [-1, 1]) {
+    const x = d * 0.199;
+    head.rod(m.steel, [x, 0.01, -0.015], [x, lift * 0.71, -0.65], 0.097, 14);
+    head.rod(m.alloy, [x, lift * 0.69, -0.626], [x, lift, -0.891], 0.066, 12);
+    for (const k of [0.23, 0.62, 0.69]) {
+      head.rod(
+        k === 0.69 ? m.gold : m.alloy,
+        [x, lift * k, -0.918 * k],
+        [x, lift * (k + 0.034), -0.918 * (k + 0.034)],
+        0.104,
+        12,
+      );
+    }
+    head.box(m.red, [x, lift, -0.861], [0.094, 0.324, 0.237], 0, 0.018);
+    head.rod(m.steel, [x, lift, -0.874], [d * 0.347, lift, -0.874], 0.083, 12);
+  }
+  head.box(m.ivory, [0, lift, -0.862], [0.575, 0.242, 0.326], 0, 0.036);
+  head.box(m.dark, [0, lift, -0.995], [0.542, 0.184, 0.105], 0, 0.016);
+  head.add(new T.PlaneGeometry(0.48, 0.063), stripe, [0, lift, -0.697]);
+  const template = head.build('锁紧臂');
   for (let k = 0; k < 4; k++) {
-    const a = (k * Math.PI) / 2 + (g.boosters ? Math.PI / 4 : Math.PI / 8);
-    const base = reach + 0.94;
-    const pedestal = new Hardware();
-    pedestal.box(m.dark, [0, -0.54, 0], [0.81, 1.19, 1.47]);
-    pedestal.box(m.steel, [0, -0.25, 0], [1.25, 0.47, 2.47]);
-    pedestal.cyl(m.red, [0, 0.32, 0], 0.171, 1.023, 12).rotation.z = Math.PI / 2;
-    const fixed = pedestal.build('支座');
+    const a = (k * Math.PI) / 2 + roll;
+    const fixed = support.clone();
     fixed.position.set(...radial(a, base, 0));
     fixed.rotation.y = a;
     decks.add(fixed);
-    const head = new Hardware();
-    const lift = (g.boosters ?? g.stages[0]).solid ? 0.91 : 1.72;
-    head.rod(m.steel, [0, 0, 0], [0, lift, -0.89], 0.161, 12);
-    for (const d of [-1, 1]) {
-      head.rod(m.alloy, [d * 0.19, 0.11, -0.092], [d * 0.19, lift, -0.82], 0.05, 8);
-      head.box(m.red, [d * 0.229, lift, -0.84], [0.072, 0.32, 0.22], 0, 0.018);
-    }
-    head.box(m.ivory, [0, lift, -0.88], [0.59, 0.25, 0.47], 0, 0.034);
-    const claw = head.build('锁紧臂');
-    claw.position.y = 0.32;
+    const claw = template.clone();
+    claw.position.y = pivot;
     fixed.add(claw);
     clamps.push(claw);
   }
+  const stopAngle = Math.atan(0.88 / lift) + Math.PI / 2 + 0.061;
   decks.add(hw.build('钢制发射平台'));
-  return { decks, clamps, opening };
+  return { decks, clamps, opening, stopAngle };
 }

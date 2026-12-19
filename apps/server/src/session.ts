@@ -12,7 +12,7 @@ const PATH_PERIOD_MS = 1000;
 
 export type ClientMsg =
   | { type: 'configure'; config: Partial<MissionConfig> & { launcherId?: string; satelliteIndex?: number; targetId?: string } }
-  | { type: 'control'; action: 'launch' | 'pause' | 'resume' | 'reset' | 'warp'; value?: number }
+  | { type: 'control'; action: 'launch' | 'terminal' | 'pause' | 'resume' | 'reset' | 'warp'; value?: number }
   | { type: 'command'; command: Command }
   | { type: 'ping'; t: number };
 
@@ -149,12 +149,16 @@ export class Session {
       case 'control':
         switch (msg.action) {
           case 'launch':
-            if (this.planning) {
-              this.send({ type: 'error', message: '弹道规划尚未完成' });
+            if (this.planning || !this.plan?.success) {
+              this.send({ type: 'error', message: this.planning ? '正在计算弹道' : '请调整任务设置后再发射' });
               return;
             }
             this.running = true;
             this.sim.command({ cmd: 'launch' });
+            break;
+          case 'terminal':
+            // 跳过等待时仍按积分步长推进，保留摆杆动作、喷水及其事件。
+            if(this.sim.phase==='COUNTDOWN' && this.sim.t< -10) this.sim.advance(-10-this.sim.t);
             break;
           case 'pause':
             this.running = false;
@@ -164,6 +168,7 @@ export class Session {
             break;
           case 'reset':
             this.warp = 1;
+            this.running = true;
             this.rebuild();
             break;
           case 'warp':

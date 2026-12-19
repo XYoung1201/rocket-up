@@ -65,15 +65,15 @@ vec3 sky(vec3 d, float h, float mu, float sunHeight, float airHeight, float hori
   // 两个尺度的高云。投影到当地水平面，环视相机时不会随屏幕平移。
   if(weather && h<14. && mu>.008) {
     vec2 plane=vec2(dot(d,east),dot(d,cross(east,up)))/max(mu,.015);
-    vec2 st=plane*vec2(.084,.177)+vec2(time*.00036,.278);
+    vec2 st=plane*vec2(.092,.132)+vec2(time*.00036,.278);
     st+=.117*texture2D(noiseMap,st*.83).gb;
     float v=vapor(st);
     float lighting=clamp(.48+3.8*(v-vapor(st+vec2(.006,.008))),0.,1.);
-    float density=smoothstep(.523,.683,v)*smoothstep(.014,.14,mu)*(1.-smoothstep(3.1,12.,h));
+    float density=smoothstep(.546,.739,v)*smoothstep(.031,.229,mu)*(1.-smoothstep(3.1,12.,h));
     vec3 cloud=mix(vec3(.24,.32,.45),vec3(1.28,1.32,1.37),lighting);
     cloud=mix(vec3(.005,.013,.031),cloud,daylight);
     cloud+=vec3(.95,.31,.069)*dusk*(.19+facing);
-    air=mix(air,cloud,density*.59);
+    air=mix(air,cloud,density*.45);
   }
   float band=exp(-hor/(.029+.19*fade));
   vec3 skyCol=deep + mix(air*max(fade,band),limb(airHeight,horizonSun),

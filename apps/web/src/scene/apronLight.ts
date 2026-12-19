@@ -1,6 +1,7 @@
 import * as T from 'three';
 import { noiseMap } from './noise';
 import { ease } from './kinematics';
+import { plumeExtent } from './steam';
 
 /** 与场区建筑的外轮廓共用一组尺寸。顺序为东、南、宽、长、高。 */
 export const hangars: readonly [number, number, number, number, number][] = [
@@ -60,11 +61,12 @@ void main(){
       shade=max(shade,.54*(1.-smoothstep(7.13,8.27,l)));
     }
     if(opacity>0.) {
-      vec2 look=p+slope*(extent.y*.37+1.)-vec2(.91,-.45)*max(0.,met-2.8);
+      vec2 look=p+slope*(extent.y*.39+1.)-vec2(1.43,-.72)*max(0.,met-3.1);
       vec2 uv=look/extent.xz;
       float eddy=texture2D(field,uv*.391+met*.013).r-.5;
-      float rad=length(vec2((abs(uv.x)-.595)*1.69,uv.y*.982));
+      float rad=length(vec2((abs(uv.x)-.85)*1.45,uv.y*.94));
       float umbra=1.-smoothstep(.43,1.15,rad+eddy*.56);
+      umbra=max(umbra,(1.-smoothstep(.25,.94,length(uv)+eddy*.54))*smoothstep(-.13,1.5,met));
       shade=max(shade,umbra*opacity*.62);
     }
   }
@@ -117,21 +119,14 @@ export class ApronLight {
   }
 
   update(t: number, day: number, sun: T.Vector3, enu: T.Object3D, fire: number, enabled: boolean) {
-    const age = Math.max(0, t - this.ignition),
-      hot = Math.max(0, t);
+    const age = Math.max(0, t - this.ignition);
     const u = this.u;
     u.day.value = day;
     u.met.value = t;
     u.fire.value = fire;
     u.sun.value.copy(sun).applyQuaternion(enu.getWorldQuaternion(new T.Quaternion()).invert());
-    u.opacity.value = enabled ? ease(age, 0.01, 0.74) * (1 - ease(t, 9, 41)) : 0;
+    u.opacity.value = enabled ? ease(age, 0.34, 0.96) * (1 - ease(t, 9, 41)) : 0;
     // 导流口扩散、浮升、横向卷吸。阴影与体积密度场从同一时刻取得包围范围。
-    this.extent
-      .set(
-        4 + 34 * (1 - Math.exp(-age * 0.781)) + 74 * (1 - Math.exp(-hot * 0.28)) + hot * 1.16,
-        2.03 + Math.min(age, 3) * 3.88 + 23 * (1 - Math.exp(-hot * 0.55)) + hot * 1.1,
-        2.43 + Math.min(age, 3) * 3.51 + 25 * (1 - Math.exp(-hot * 0.56)) + hot * 1.18,
-      )
-      .multiplyScalar(this.scale);
+    this.extent.set(...plumeExtent(t, this.ignition, this.scale));
   }
 }

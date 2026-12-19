@@ -8,12 +8,14 @@
   "scripts": {
     "dev": "concurrently -n server,web -c cyan,magenta \"npm run dev -w @rocket-up/server\" \"npm run dev -w @rocket-up/web\"",
     "build": "npm run build -w @rocket-up/web",
+    "pack:local": "npm run build && node scripts/pack-local.mjs",
     "start": "npm run build && npm run start -w @rocket-up/server",
     "test": "npm test -w @rocket-up/core && npm test -w @rocket-up/web",
     "typecheck": "tsc -p packages/core && tsc -p apps/server && tsc -p apps/web"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.7.0"
   },
   "engines": { "node": ">=20" }

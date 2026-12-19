@@ -1,88 +1,149 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Rocket Up · 发射 · 轨道 · 姿态 一体化仿真</title>
-  <link rel="icon" href="/logo.png" />
-</head>
-<body>
-  <canvas id="gl"></canvas>
-  <div id="vignette"></div>
-  <button id="quickLaunch" class="btn go hidden">发射</button>
-
-  <!-- ============ 顶栏：品牌 / 任务阶段 / 时钟 / 时间控制 ============ -->
-  <header id="topbar">
-    <div class="brand">
-      <img src="/logo.png" alt="" />
-      <div class="brand-text"><h1>Rocket Up</h1><span>LAUNCH · ORBIT · ATTITUDE</span></div>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d192a" />
+    <title>Rocket Up · 飞行控制台</title>
+    <link rel="icon" type="image/png" href="/logo.png" />
+    <link rel="apple-touch-icon" href="/logo.png" />
+    <link rel="preload" as="image" href="/logo.png" />
+  </head>
+  <body>
+    <canvas id="gl" aria-label="三维发射场与航天器"></canvas>
+    <div id="labels" aria-hidden="true"></div>
+    <aside id="rail" aria-label="任务控制">
+      <header class="brand">
+        <img src="/logo.png" alt="Rocket Up 蓝金徽标" width="62" height="62" />
+        <div class="brand-text">
+          <h1>ROCKET <em>UP</em></h1>
+          <span>飞行控制台</span>
+        </div>
+      </header>
+      <div id="missionClock">
+        <div class="status-line">
+          <span id="state"><i id="link"></i><span id="phase" role="status">连接中</span></span>
+          <label class="speed" title="仿真速度（逗号减速，句号加速）">
+            <i data-icon="speed"></i><span id="warpLabel">1×</span><i data-icon="down"></i>
+            <select id="warp" aria-label="仿真速度"></select>
+          </label>
+        </div>
+        <time id="met" aria-label="任务时间">T−00:30.0</time>
+        <div class="utc-line"><time id="utc"></time><span>UTC</span><span id="effWarp"></span></div>
+      </div>
+      <button
+        id="briefToggle"
+        class="only-compact icon"
+        title="任务概览"
+        aria-label="任务概览"
+        aria-expanded="false"
+        data-icon="menu"
+      ></button>
+      <div id="brief">
+        <section class="summary">
+          <div class="section-title">
+            <h2 id="summaryTitle">任务概览</h2>
+            <button data-panel="mission" class="text-button"><i data-icon="edit"></i><span id="editLabel">设置</span></button>
+          </div>
+          <div class="brief-spec">
+            <button class="vehicle" data-panel="rocket" title="查看火箭参数">
+              <b id="craft">RU-2</b><i data-icon="next"></i>
+            </button>
+            <dl id="specs"></dl>
+            <button id="blueprint" data-panel="rocket" title="查看火箭结构与参数" aria-label="查看火箭结构与参数"></button>
+          </div>
+        </section>
+        <section class="sequence">
+          <div class="section-title">
+            <h2 id="sequenceTitle">发射程序</h2>
+            <button id="skip" class="text-button" hidden>跳至 T−10 秒<i data-icon="skip"></i></button>
+          </div>
+          <ol id="sequenceList"></ol>
+          <div id="satControls" hidden>
+            <button class="action-row" data-panel="orbit"><i data-icon="orbit"></i>轨道机动<i data-icon="next"></i></button>
+            <button class="action-row" data-panel="attitude"><i data-icon="point"></i>姿态控制<i data-icon="next"></i></button>
+          </div>
+        </section>
+      </div>
+      <section id="flyout" class="hidden" aria-labelledby="flyTitle">
+        <header>
+          <button id="flyClose" class="icon" aria-label="返回任务概览" title="返回（Esc）" data-icon="back"></button>
+          <h2 id="flyTitle"></h2>
+        </header>
+        <div id="flyBody"></div>
+      </section>
+      <footer id="actions">
+        <div id="notice" role="status" hidden></div>
+        <div class="control-row">
+          <button id="btnPlay" class="btn" hidden></button>
+          <button id="quickLaunch" class="btn go" disabled><i data-icon="launch"></i>开始倒计时<kbd>L</kbd></button>
+          <button id="reset" class="btn secondary" title="复位任务" aria-label="复位任务" data-icon="reset" hidden></button>
+        </div>
+      </footer>
+    </aside>
+    <main id="display">
+      <header id="topbar">
+        <label id="pickCamera"
+          ><i data-icon="camera"></i><span id="cameraLabel">发射台</span><i data-icon="down"></i
+          ><select id="cameraSelect" aria-label="机位"></select
+        ></label>
+        <nav id="cameras" aria-label="相机机位">
+          <i data-icon="camera" aria-hidden="true"></i>
+          <button data-cam="pad" title="发射台（1）" class="on">发射台</button>
+          <button data-cam="chase" title="跟随航天器（2）">跟随</button>
+          <button data-cam="engine" title="发动机特写（5）">发动机</button>
+          <button data-cam="wide" title="全景跟踪（6）">远景</button>
+          <button data-cam="sat" title="卫星特写（3）">卫星</button>
+          <button data-cam="orbit" title="轨道全景（4）">轨道</button>
+        </nav>
+        <nav class="tools" aria-label="画面工具">
+          <button data-panel="view" class="icon" title="显示与环境设置" aria-label="显示与环境设置" data-icon="settings"></button>
+          <button id="btnHide" class="icon" title="隐藏界面，轻触画面恢复（H）" aria-label="隐藏界面" data-icon="hide"></button>
+          <button id="btnFull" class="icon" title="全屏（F）" aria-label="全屏" data-icon="full"></button>
+        </nav>
+      </header>
+      <div id="stage" aria-hidden="true"></div>
+      <section id="dock" aria-label="飞行数据">
+        <div id="instruments">
+          <dl id="metrics"></dl>
+          <nav id="dockTabs" aria-label="数据面板">
+            <button data-tab="telemetry"><i data-icon="gauge"></i>遥测</button>
+            <button data-tab="map"><i data-icon="map"></i>航迹</button>
+            <button data-tab="chart"><i data-icon="chart"></i>曲线</button>
+            <button data-tab="log"><i data-icon="log"></i>日志</button>
+          </nav>
+        </div>
+        <div class="dock-body" hidden>
+          <div id="dockHead">
+            <h2 id="dockTitle"></h2>
+            <div id="tmTabs" class="tabs"></div>
+            <div id="dockExtra"></div>
+            <a id="csv" download="rocket-up-telemetry.csv" class="text-button" title="导出遥测 CSV" aria-label="导出遥测 CSV"
+              ><i data-icon="download"></i><span>导出 CSV</span></a
+            >
+            <button id="dockSize" class="icon" title="展开数据面板" aria-label="展开数据面板" data-icon="expand"></button>
+            <button id="dockClose" class="icon" title="关闭面板（Esc）" aria-label="关闭数据面板" data-icon="close"></button>
+          </div>
+          <div id="telemetry" data-pane="telemetry" class="pane"><div id="tmBody"></div></div>
+          <div data-pane="map" class="pane"><canvas id="mapCanvas"></canvas></div>
+          <div data-pane="chart" class="pane"><canvas id="chartCanvas"></canvas></div>
+          <div data-pane="log" class="pane"><ul id="logList"></ul></div>
+        </div>
+      </section>
+    </main>
+    <dialog id="confirmReset" aria-labelledby="resetTitle">
+      <h2 id="resetTitle">复位任务？</h2>
+      <p>返回发射台并清空本次飞行记录。保留火箭、轨道和发射场设置。</p>
+      <form method="dialog">
+        <button value="cancel" class="btn secondary" autofocus>取消</button
+        ><button value="reset" class="btn danger">复位任务</button>
+      </form>
+    </dialog>
+    <div id="boot">
+      <img src="/logo.png" alt="" width="108" height="108" />
+      <h1>ROCKET <em>UP</em></h1>
+      <p>正在加载发射场…</p>
     </div>
-    <ol id="phaseSteps" class="steps">
-      <li data-p="PRELAUNCH">任务准备</li>
-      <li data-p="COUNTDOWN">倒计时</li>
-      <li data-p="ASCENT">上升段</li>
-      <li data-p="COAST">入轨</li>
-      <li data-p="ORBIT">在轨运行</li>
-    </ol>
-    <div class="clock">
-      <div><em>MET</em><b id="met">T-00:30.0</b></div>
-      <div><em>UTC</em><b id="utc">--</b></div>
-    </div>
-    <div class="timectl">
-      <button id="btnPlay" class="icon" title="暂停 / 继续（空格）"></button>
-      <button id="warpDown" class="icon" title="减速（,）">−</button>
-      <div class="warp"><em>倍速</em><b id="warpLabel">1×</b><i id="effWarp"></i></div>
-      <button id="warpUp" class="icon" title="加速（.）">+</button>
-    </div>
-    <div class="tools">
-      <span id="link" class="link" title="后端连接"></span>
-      <button id="btnHide" class="icon" title="隐藏界面（H）">◐</button>
-      <button id="btnFull" class="icon" title="全屏（F）">⛶</button>
-    </div>
-  </header>
-
-  <!-- ============ 左侧一级导航 + 单一展开面板 ============ -->
-  <nav id="rail">
-    <button data-panel="mission"><i>◎</i><span>任务</span></button>
-    <button data-panel="rocket"><i>▲</i><span>火箭</span></button>
-    <button data-panel="orbit"><i>⊙</i><span>轨道</span></button>
-    <button data-panel="attitude"><i>✥</i><span>姿态</span></button>
-    <button data-panel="env"><i>☼</i><span>环境</span></button>
-    <button data-panel="view"><i>◫</i><span>视图</span></button>
-    <button id="smallHud"><i>▥</i><span>遥测</span></button>
-  </nav>
-  <section id="flyout" class="glass hidden">
-    <header><h2 id="flyTitle"></h2><button id="flyClose" class="icon" title="收起（Esc）">✕</button></header>
-    <div id="flyBody"></div>
-  </section>
-
-  <!-- ============ 右侧：随阶段切换的遥测卡片 ============ -->
-  <aside id="telemetry" class="glass">
-    <div class="tabs" id="tmTabs"></div>
-    <div id="tmBody"></div>
-  </aside>
-
-  <!-- ============ 底部：地图 / 曲线 / 事件（标签切换） ============ -->
-  <section id="dock" class="glass">
-    <div class="tabs" id="dockTabs">
-      <button data-tab="map" class="on">星下点</button>
-      <button data-tab="chart">遥测曲线</button>
-      <button data-tab="log">事件日志</button>
-      <span class="spacer"></span>
-      <span id="dockExtra"></span>
-      <button id="dockSize" class="icon" title="展开 / 收起">▴</button>
-    </div>
-    <div class="dock-body">
-      <div data-pane="map" class="pane on"><canvas id="mapCanvas"></canvas></div>
-      <div data-pane="chart" class="pane"><canvas id="chartCanvas"></canvas></div>
-      <div data-pane="log" class="pane"><ul id="logList"></ul></div>
-    </div>
-  </section>
-
-  <div id="toasts"></div>
-  <div id="banner" class="hidden"></div>
-  <div id="labels"></div>
-  <div id="boot"><div class="ring"></div><p>正在连接仿真服务…</p></div>
-  <script type="module" src="/src/main.ts"></script>
-</body>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
 </html>

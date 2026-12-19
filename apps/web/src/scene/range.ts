@@ -102,8 +102,9 @@ export function landscape(site: string, sky: Record<string, T.IUniform>) {
         (0.56 + ridge * 0.34 + Math.sin(z * 0.004 + x * 0.013) * 0.092) *
         Math.min(1, Math.max(0, (radius - 1490) / 4400)) *
         (site === 'xichang' ? 1130 : 354);
-      const wet = coast.x * x + coast.y * z > 780;
-      const height = -8.47 - radius ** 2 / 12756274 + (wet ? 0 : hills);
+      // 海岸坡面跨多个网格渐变，避免侧视时沿网格边缘出现台阶。
+      const slope = coast.lengthSq() ? 1 - T.MathUtils.smoothstep(coast.x * x + coast.y * z, -270, 785) : 1;
+      const height = -8.47 - radius ** 2 / 12756274 + slope * hills;
       pos.push(x, height, z);
       if (i < N && j < N) {
         const a = i * size + j;

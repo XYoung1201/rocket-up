@@ -190,6 +190,9 @@ export class MissionSim {
         if (this.phase === 'PRELAUNCH') {
           this.phase = 'COUNTDOWN';
           this.log('major', 'launch', 'countdown', `进入 ${this.cfg.countdown.toFixed(0)} 秒倒计时，自动发射程序启动`);
+          // 短倒计时的首个动作可能恰好与启动指令同时发生。
+          if(this.t===-10)this.log('info','launch','arms','T-10 s 勤务臂开始撤离');
+          if(this.t===-5)this.log('info','launch','water','T-5 s 喷水降噪系统启动');
         }
         break;
       case 'scrub':
@@ -339,13 +342,13 @@ export class MissionSim {
   private countdownStep(dt: number) {
     const t1 = this.t + dt;
     const passes = (x: number) => this.t < x - 1e-9 && t1 >= x - 1e-9;
-    if (passes(-10)) this.log('info', 'launch', 'arms', 'T-10 s 摆杆摆开，转电完成');
-    if (passes(-5)) this.log('info', 'launch', 'water', 'T-5 s 喷水降噪系统启动');
+    if (passes(-10)) this.log('info', 'launch', 'arms', 'T-10 s 勤务臂开始撤离', -10);
+    if (passes(-5)) this.log('info', 'launch', 'water', 'T-5 s 喷水降噪系统启动', -5);
     const st0 = this.spec.stages[0];
     if (!st0.solid && passes(-3)) {
       this.rocket.engineOn = true;
       this.rocket.engineStartT = -3;
-      this.log('major', 'launch', 'ignite', `T-3 s ${st0.name}发动机点火，推力爬升`);
+      this.log('major', 'launch', 'ignite', `T-3 s ${st0.name}发动机点火，推力爬升`, -3);
     }
     if (this.rocket.engineOn) this.rocket.throttle = clamp((t1 - this.rocket.engineStartT) / 2.5, 0, 1);
   }
@@ -1362,9 +1365,9 @@ export class MissionSim {
     return this.events.filter((e) => e.id > id);
   }
 
-  private log(level: EventLevel, domain: EventDomain, key: string, text: string) {
+  private log(level: EventLevel, domain: EventDomain, key: string, text: string, at = this.t) {
     if (this.headless && level !== 'fail' && level !== 'success') return;
-    this.events.push({ id: this.evId++, t: this.t, key, text, level, domain });
+    this.events.push({ id: this.evId++, t: at, key, text, level, domain });
     if (this.events.length > 600) this.events.splice(0, this.events.length - 600);
   }
 

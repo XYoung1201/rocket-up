@@ -43,3 +43,86 @@ export function turbulence(size = 512) {
 }
 
 export const noiseMap = turbulence();
+
+let sharedVolume: T.Data3DTexture | undefined;
+/** 烟雾、天空和尾焰共用的周期三维纹理，只生成一次。 */
+export function flowTexture() {
+  return (sharedVolume ??= volumeNoise());
+}
+
+function volumeNoise() {
+  const N = 96,
+    random = rand(0x6f313);
+  const grid = new Float32Array(N * N * N);
+  const lerp = (x: number, y: number, s: number) => x + (y - x) * s;
+  for (const [count, weight] of [
+    [4, 0.46],
+    [8, 0.26],
+    [16, 0.155],
+    [32, 0.09],
+    [48, 0.035],
+  ]) {
+    const v = Float32Array.from({ length: count ** 3 }, () => random());
+    const coords = Array.from({ length: N }, (_, i) => {
+      const k = (count * i) / N,
+        a = Math.floor(k),
+        f = k - a;
+      return { a, b: (a + 1) % count, t: f * f * (3 - 2 * f) };
+    });
+    for (let z = 0; z < N; z++)
+      for (let y = 0; y < N; y++) {
+        const p = coords[z],
+          q = coords[y];
+        const a = (p.a * count + q.a) * count,
+          b = (p.a * count + q.b) * count;
+        const c = (p.b * count + q.a) * count,
+          d = (p.b * count + q.b) * count;
+        for (let x = 0; x < N; x++) {
+          const u = coords[x];
+          const v0 = lerp(lerp(v[a + u.a], v[a + u.b], u.t), lerp(v[b + u.a], v[b + u.b], u.t), q.t);
+          const v1 = lerp(lerp(v[c + u.a], v[c + u.b], u.t), lerp(v[d + u.a], v[d + u.b], u.t), q.t);
+          grid[(z * N + y) * N + x] += weight * lerp(v0, v1, p.t);
+        }
+      }
+  }
+  // G 通道为多尺度 Worley 距离场。以特征点为中心光栅化有限邻域，
+  // 重复采样时边界连续。与 R 通道的平滑平流场分开，避免整片烟同时伸缩。
+  const packed = new Uint8Array(N * N * N * 2);
+  for (let k = 0; k < grid.length; k++) packed[k * 2] = grid[k] * 255;
+  for (const [count, amplitude] of [
+    [6, 147],
+    [12, 74],
+    [24, 34],
+  ]) {
+    const span = N / count;
+    grid.fill(span * span);
+    for (let z = 0; z < count; z++)
+      for (let y = 0; y < count; y++)
+        for (let x = 0; x < count; x++) {
+          const cx = (x + 0.06 + 0.88 * random()) * span,
+            cy = (y + 0.06 + 0.88 * random()) * span,
+            cz = (z + 0.06 + 0.88 * random()) * span;
+          for (let k = Math.ceil(cz - span); k <= cz + span; k++) {
+            const a = ((k + N) % N) * N * N;
+            for (let j = Math.ceil(cy - span); j <= cy + span; j++) {
+              const b = a + ((j + N) % N) * N,
+                d = (k - cz) ** 2 + (j - cy) ** 2;
+              if (d >= span * span) continue;
+              for (let i = Math.ceil(cx - span); i <= cx + span; i++) {
+                const index = b + ((i + N) % N);
+                grid[index] = Math.min(grid[index], d + (i - cx) ** 2);
+              }
+            }
+          }
+        }
+    for (let k = 0; k < grid.length; k++) packed[k * 2 + 1] += Math.floor(amplitude * (1 - Math.sqrt(grid[k]) / span));
+  }
+  const tex = new T.Data3DTexture(packed, N, N, N);
+  tex.format = T.RGFormat;
+  tex.minFilter = T.LinearMipmapLinearFilter;
+  tex.magFilter = T.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.wrapS = tex.wrapT = tex.wrapR = T.RepeatWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}

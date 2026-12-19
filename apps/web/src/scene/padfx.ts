@@ -3,6 +3,7 @@ import * as T from 'three';
 import type { VehicleGeometry } from '@rocket-up/core';
 import { rand } from './util';
 import { noiseMap } from './noise';
+import { waterOutlets } from './kinematics';
 
 const vertex = /* glsl */ `
 #include <common>
@@ -61,23 +62,52 @@ void main(){
     initial*=openingRate;
     p+=initial*age+vec3(0.,-4.905*age*age,0.);
     velocity=initial-vec3(0.,9.81*age,0.);
-    float heat=smoothstep(ignition,ignition+.82,met)*(1.-smoothstep(3.,7.,met));
-    float deflection=sign(origin.x+.04)*heat*age*age;
+    float heat=smoothstep(ignition,ignition+.416,met)*(1.-smoothstep(3.,7.,met));
+    float release=smoothstep(-.019,.16,met)*heat;
+    float contact=smoothstep(.22,.56,age);
+    float pressure=heat*(.57+.43*release);
+    float deflection=sign(origin.x+.04)*pressure*age*age;
+    float broken=1.-pressure*smoothstep(.161,.526,age);
+    openingRate*=broken;
+    p.z+=d*pressure*contact*(age+.26);
     p.x+=deflection*age*4.9;
     velocity.x+=deflection*14.7;
     p.y+=heat*age*age*(.51+1.4*offset.z);
     vec3 col=mix(vec3(.095,.193,.265),vec3(.68,.88,1.06),day);
-    col+=vec3(1.78,.46,.037)*heat*exp(-abs(p.z)*.45);
+    col+=vec3(2.41,.656,.084)*heat*exp(-abs(p.z)*.39);
+    col*=.89+.11*openingRate;
     #ifdef STREAM
       vPlane=vec2(position.x,age);
       eddy=vec3(clock,origin.x,origin.z);
-      width=.22+age*(.48+age*.94);
+      width=.23+age*(.49+age*.94)*(1.+pressure);
       vTint=vec4(col,openingRate*(1.-smoothstep(.18,.83,age)));
     #else
-      width=.008+seed.y*.017+age*.031;
-      stretch=.013+seed.x*.032;
+      width=.005+seed.y*.012+age*.023;
+      stretch=.009+seed.x*.018;
       vTint=vec4(col*(.62+seed.w*.94),openingRate*.45*(1.-smoothstep(.58,.89,age)));
     #endif
+  #endif
+  #ifdef DROPLET
+    // 从水帘与高温燃气接触处甩出的短寿命水滴。出发时的工况决定初速度。
+    float life=.33+.61*seed.w;
+    float age=fract(clock/life+seed.x)*life;
+    float born=met-age;
+    float gain=smoothstep(ignition+.04,ignition+.3,born)*(1.-smoothstep(1.92,4.7,born));
+    float release=smoothstep(-.019,.21,born);
+    float signZ=sign(p.z);
+    p.x+=offset.x*.92;
+    p.z=signZ*(opening-.93+.62*offset.z);
+    p.y=-.13+offset.y*.67;
+    vec3 initial=vec3(1.74*p.x/opening+offset.x*4.9,1.3+seed.z*3.81,signZ*(1.3+seed.w*4.27));
+    initial*=.49+.71*release+seed.y*.51;
+    float reach=1.-exp(-2.16*age);
+    p+=initial*(reach/2.16)+vec3(0.,-4.905*age*age,0.);
+    velocity=initial*(1.-reach)-vec3(0.,9.81*age,0.);
+    width=.005+.011*seed.y;
+    stretch=.004+.009*seed.z;
+    vec3 col=mix(vec3(.294,.37,.446),vec3(1.25,1.43,1.51),day)
+      +vec3(3.17,.922,.176)*exp(-.26*abs(p.z))*(1.+release);
+    vTint=vec4(col,gain*(.36+.51*seed.z)*(1.-smoothstep(.28,.97,age/life)));
   #endif
   #ifdef SPARK
     float life=.34+seed.w*.57;
@@ -88,7 +118,7 @@ void main(){
     p+=initial*age+vec3(0.,-4.9*age*age,0.);
     velocity=initial-vec3(0.,9.8*age,0.);
     width=.018+.033*seed.y;
-    stretch=.024;
+    stretch=.015;
     vTint=vec4(vec3(12.,2.03,.067)*(.69+seed.y),pulse*(1.-age/life));
   #endif
   vec4 eye=modelViewMatrix*vec4(p,1.);
@@ -149,6 +179,7 @@ export class PadEffects {
   private readonly jets: T.Mesh;
   private readonly streams: T.Mesh;
   private readonly glow: T.Mesh;
+  private readonly spray: T.Mesh;
   private readonly vents: T.Mesh | null = null;
 
   constructor(opening: number, g: VehicleGeometry, H: number) {
@@ -187,9 +218,11 @@ export class PadEffects {
       this.group.add(mesh);
       return mesh;
     };
-    const nozzle = (i: number) => [((i % 5) - 2) * opening * 0.297, 0.21, (i % 2 ? 1 : -1) * (opening + 0.84)];
-    this.streams = create('STREAM', 10, nozzle);
-    this.jets = create('DELUGE', 12400, nozzle);
+    const outlets = waterOutlets(opening, !!g.boosters);
+    const nozzle = (i: number) => [outlets[Math.floor(i / 2) % outlets.length], 0.21, (i % 2 ? 1 : -1) * (opening + 0.84)];
+    this.streams = create('STREAM', 2 * outlets.length, nozzle);
+    this.jets = create('DELUGE', g.boosters ? 12400 : 6300, nozzle);
+    this.spray = create('DROPLET', 5600, nozzle);
     this.glow = create('SPARK', 240, (i) => [(i % 2 ? 1 : -1) * (opening + 0.42), -2.96 + random(), (random() - 0.5) * opening]);
     const r = g.diameter * 0.5;
     const ports = g.stages.filter((s) => ['kerolox', 'hydrolox', 'methalox'].includes(s.fuel)).length;
@@ -207,6 +240,7 @@ export class PadEffects {
     const dt = met - this.shared.ignition.value;
     this.streams.visible = this.jets.visible = met > -5 && met < 7.8;
     this.glow.visible = dt > 0 && dt < 2.4;
+    this.spray.visible = dt > 0 && met < 5.67;
     if (this.vents) this.vents.visible = met < 3.8;
   }
 }

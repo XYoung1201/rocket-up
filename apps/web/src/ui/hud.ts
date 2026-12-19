@@ -1,5 +1,5 @@
 /**
- * 右侧遥测卡：按任务阶段切换标签组（上升段：飞行 / 推进 / 制导；在轨：轨道 / 姿态 / 执行机构 / 电源测控），
+ * 底部遥测面板：按任务阶段切换标签组（上升段：飞行 / 推进 / 制导；在轨：轨道 / 姿态 / 执行机构 / 电源测控），
  * 同一时刻只显示一个标签页，不堆叠。数值原位刷新，不重建 DOM。
  */
 import type { Telemetry, SatSnap } from '@rocket-up/core';
@@ -25,7 +25,8 @@ export class TelemetryCard {
 
   private buildGroup(key: string) {
     this.groupKey = key;
-    this.tabs = key === 'orbit' ? [tabOrbit(), tabAttitude(), tabActuators(), tabPower()] : [tabFlight(), tabProp(), tabGuidance()];
+    this.tabs =
+      key === 'orbit' ? [tabOrbit(), tabAttitude(), tabActuators(), tabPower()] : [tabFlight(), tabProp(), tabGuidance()];
     this.tabsEl.innerHTML = '';
     for (const t of this.tabs) {
       const b = h('button', { text: t.label, 'data-t': t.id });
@@ -38,7 +39,10 @@ export class TelemetryCard {
   show(id: string) {
     this.cur = id;
     this.remembered[this.groupKey] = id;
-    this.tabsEl.querySelectorAll<HTMLElement>('button').forEach((b) => b.classList.toggle('on', b.dataset.t === id));
+    this.tabsEl.querySelectorAll<HTMLElement>('button').forEach((b) => {
+      b.classList.toggle('on', b.dataset.t === id);
+      b.setAttribute('aria-pressed', String(b.dataset.t === id));
+    });
     const t = this.tabs.find((x) => x.id === id)!;
     this.body.replaceChildren(t.el);
     if (store.tm) t.update(store.tm);
@@ -58,11 +62,11 @@ function tabFlight(): Tab {
     { k: 'mass', label: '全箭质量', unit: 't' },
     { k: 'pitch', label: '俯仰角', unit: '°' },
     { k: 'aoa', label: '攻角', unit: '°' },
-    { k: 'pa', label: '环境压力', unit: 'kPa', wide: true },
+    { k: 'pa', label: '环境压力', unit: 'kPa' },
+    { k: 'peak', label: '峰值动压', unit: 'kPa' },
   ]);
   const thr = bar('hot');
   const el = h('div', {}, kv.el, h('div', { class: 'sub', text: '推力 / 节流' }), thr.el);
-  let maxQ = 0;
   return {
     id: 'flight',
     label: '飞行',
@@ -70,8 +74,6 @@ function tabFlight(): Tab {
     update(tm) {
       const R = tm.rocket;
       if (!R) return;
-      if (tm.t < 1) maxQ = 0;
-      maxQ = Math.max(maxQ, R.dynQ);
       kv.set('alt', f(R.alt / 1000, 2));
       kv.set('vi', f(R.vInertial, 0));
       kv.set('vv', f(R.vVert, 0));
@@ -82,7 +84,8 @@ function tabFlight(): Tab {
       kv.set('mass', f(R.mass / 1000, 2));
       kv.set('pitch', f(R.pitch, 1));
       kv.set('aoa', f(R.aoa, 2), R.aoa > 4 && R.dynQ > 5000 ? 'bad' : '');
-      kv.set('pa', `${f(R.ambientP / 1000, 2)}  ·  Max-Q ${f(maxQ / 1000, 1)}`);
+      kv.set('pa', f(R.ambientP / 1000, 2));
+      kv.set('peak', f(store.peakDynQ / 1000, 1));
       thr.set(R.engineOn ? R.throttle : 0, R.engineOn ? `${f(R.throttle * 100, 0)} %` : '关机', `${f(R.thrust / 1000, 0)} kN`);
     },
   };
@@ -99,7 +102,8 @@ function tabProp(): Tab {
     label: '推进',
     el,
     update(tm) {
-      const R = tm.rocket, L = store.config?.launcher;
+      const R = tm.rocket,
+        L = store.config?.launcher;
       if (!R || !L) return;
       const sig = L.id + L.stages.length;
       if (sig !== builtFor) {
@@ -118,11 +122,22 @@ function tabProp(): Tab {
         });
         el.append(h('div', { class: 'sub', text: '分离状态' }), pills);
       }
-      if (bBar) bBar.set(R.boosterPropCap ? R.boosterProp / R.boosterPropCap : 0, R.boosters ? `${f(R.boosterProp / 1000, 1)} t` : '已分离', R.boostersBurning ? '工作中' : '');
+      if (bBar)
+        bBar.set(
+          R.boosterPropCap ? R.boosterProp / R.boosterPropCap : 0,
+          R.boosters ? `${f(R.boosterProp / 1000, 1)} t` : '已分离',
+          R.boostersBurning ? '工作中' : '',
+        );
       bars.forEach((b, i) => {
-        const p = R.prop[i] ?? 0, cap = R.propCap[i] || 1;
+        const p = R.prop[i] ?? 0,
+          cap = R.propCap[i] || 1;
         const on = R.stage === i && R.engineOn;
-        b.set(p / cap, i < R.stage ? '已分离' : `${f(p / 1000, 1)} t`, on ? '点火' : i === R.stage ? '待机' : '', on ? 'hot' : '');
+        b.set(
+          p / cap,
+          i < R.stage ? '已分离' : `${f(p / 1000, 1)} t`,
+          on ? '点火' : i === R.stage ? '待机' : '',
+          on ? 'hot' : '',
+        );
       });
       const st = [
         ['助推器', L.boosters ? (R.boosters ? 'on' : '') : 'n'],
@@ -130,7 +145,9 @@ function tabProp(): Tab {
         ...L.stages.map((s, i) => [s.name, i >= R.stage ? 'on' : '']),
         ['载荷', R.payload ? 'on' : 'hot'],
       ].filter((x) => x[1] !== 'n');
-      const html = st.map(([n, c]) => `<span class="pill ${c}">${n}${c === 'on' ? '' : c === 'hot' ? ' 已释放' : ' 已分离'}</span>`).join('');
+      const html = st
+        .map(([n, c]) => `<span class="pill ${c}">${n}${c === 'on' ? '' : c === 'hot' ? ' 已释放' : ' 已分离'}</span>`)
+        .join('');
       if (pills.innerHTML !== html) pills.innerHTML = html;
     },
   };
@@ -166,7 +183,9 @@ function tabGuidance(): Tab {
       kv.set('yaw', f(G.yaw, 3));
       kv.set('az', store.plan ? f(store.plan.azimuthDeg, 2) : '—');
       const p = store.plan;
-      const html = p ? `预规划：程序转弯 <b>${f(p.kickDeg, 2)}°</b>，预计 T+${f(p.insertionT, 0)} s 入轨，末级余量 <b>${f(p.propMargin, 0)} kg</b>` : '等待弹道规划…';
+      const html = p
+        ? `预规划：程序转弯 <b>${f(p.kickDeg, 2)}°</b>，预计 T+${f(p.insertionT, 0)} s 入轨，末级余量 <b>${f(p.propMargin, 0)} kg</b>`
+        : '等待弹道规划…';
       if (plan.innerHTML !== html) plan.innerHTML = html;
     },
   };
@@ -218,26 +237,30 @@ function tabOrbit(): Tab {
   };
 }
 
-/** 姿态仪：左侧为相对 LVLH 的人工地平仪（滚转/俯仰 + 偏航刻度），右侧为指向误差靶（对数半径） */
+/** 姿态仪：左侧为相对 LVLH 的人工地平仪（滚转与俯仰），右侧为指向误差靶（对数半径） */
 class Adi {
-  cv = h('canvas', { class: 'adi' });
+  cv = h('canvas', { class: 'adi', role: 'img', 'aria-label': '相对轨道坐标系的人工地平仪与对数指向误差靶' });
   private ctx = this.cv.getContext('2d')!;
   draw(S: SatSnap) {
-    const cv = this.cv, dpr = Math.min(devicePixelRatio, 2);
-    const W = cv.clientWidth || 306, H = 150;
-    if (cv.width !== W * dpr) {
-      cv.width = W * dpr;
-      cv.height = H * dpr;
-      cv.style.height = H + 'px';
+    const cv = this.cv,
+      dpr = Math.min(devicePixelRatio, 2);
+    // 固定两个独立表盘的几何比例，按 CSS 实际宽度和设备像素比统一缩放。
+    const width = Math.round((cv.clientWidth || 300) * dpr),
+      height = Math.round((width * 155) / 300);
+    if (cv.width !== width || cv.height !== height) {
+      cv.width = width;
+      cv.height = height;
     }
     const c = this.ctx;
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, W, H);
+    c.setTransform(width / 300, 0, 0, height / 155, 0, 0);
+    c.clearRect(0, 0, 300, 155);
     const L = lvlhMatrix(S.r, S.v);
     const qlb = qFromMat(mulMM(transpose(L), qToMat(S.q)));
     const [roll, pitch, yaw] = qToEuler321(qlb).map((x) => x * RAD);
     // 左：地平仪
-    const cx = 72, cy = 72, R = 62;
+    const cx = 69,
+      cy = 65,
+      R = 57;
     c.save();
     c.beginPath();
     c.arc(cx, cy, R, 0, Math.PI * 2);
@@ -245,9 +268,9 @@ class Adi {
     c.translate(cx, cy);
     c.rotate((-roll * Math.PI) / 180);
     const py = Math.max(-90, Math.min(90, pitch)) * 1.6;
-    c.fillStyle = '#163a6e';
+    c.fillStyle = '#214b7d';
     c.fillRect(-200, -400 + py, 400, 400);
-    c.fillStyle = '#4a2f1c';
+    c.fillStyle = '#684426';
     c.fillRect(-200, py, 400, 400);
     c.strokeStyle = '#fff';
     c.lineWidth = 1.5;
@@ -266,7 +289,7 @@ class Adi {
       if (p % 20 === 0) c.fillText(String(p), w + 10, y + 3);
     }
     c.restore();
-    c.strokeStyle = 'rgba(78,242,255,0.6)';
+    c.strokeStyle = '#617c9c';
     c.lineWidth = 1;
     c.beginPath();
     c.arc(cx, cy, R, 0, Math.PI * 2);
@@ -283,36 +306,65 @@ class Adi {
     c.stroke();
     c.fillStyle = '#ffc266';
     c.fillRect(cx - 1.5, cy - 1.5, 3, 3);
-    // 偏航刻度
-    c.fillStyle = 'rgba(0,0,0,0.4)';
-    c.fillRect(cx - R, H - 14, 2 * R, 13);
-    c.fillStyle = '#9af8ff';
-    c.textAlign = 'center';
-    c.fillText(`R ${roll.toFixed(1)}  P ${pitch.toFixed(1)}  Y ${yaw.toFixed(1)}`, cx, H - 4);
-    // 右：指向误差靶
-    const tx = W - 80, ty = 70, TR = 58;
-    c.strokeStyle = 'rgba(100,196,255,0.25)';
-    c.fillStyle = 'rgba(132,162,198,0.8)';
-    c.textAlign = 'left';
-    const rings = [0.01, 0.1, 1, 10];
-    const rr = (deg: number) => (Math.max(0, Math.log10(Math.max(deg, 0.001)) + 3) / 5) * TR;
-    for (const d of rings) {
+    // 以固定机体标记为基准，刻度跟随地平线旋转。
+    c.save();
+    c.translate(cx, cy);
+    c.rotate((-roll * Math.PI) / 180);
+    for (let d = -60; d <= 60; d += 10) {
+      c.save();
+      c.rotate((d * Math.PI) / 180);
+      c.fillStyle = d === 0 ? '#ffc04d' : 'rgba(255,255,255,.82)';
+      c.fillRect(d === 0 ? -2 : -0.65, -R, d === 0 ? 4 : 1.3, d % 30 === 0 ? 7 : 3);
+      c.restore();
+    }
+    c.restore();
+
+    // 对数靶的每一环相差一个数量级，最外层显示不超过 180 度的误差。
+    const tx = 230,
+      ty = cy,
+      TR = R;
+    const rr = (deg: number) => Math.min(1, (Math.log10(Math.max(deg, 0.001)) + 3) / 5) * TR;
+    c.lineWidth = 1;
+    c.fillStyle = '#15263d';
+    c.beginPath();
+    c.arc(tx, ty, TR, 0, 2 * Math.PI);
+    c.fill();
+    for (const d of [0.01, 0.1, 1, 10, 100]) {
       c.beginPath();
-      c.arc(tx, ty, rr(d), 0, Math.PI * 2);
+      c.arc(tx, ty, rr(d), 0, 2 * Math.PI);
+      c.strokeStyle = d === 100 ? '#617c9c' : '#394e6c';
       c.stroke();
-      c.fillText(d >= 1 ? `${d}°` : `${d}`, tx + rr(d) * 0.71 + 2, ty - rr(d) * 0.71);
     }
     c.beginPath();
     c.moveTo(tx - TR, ty);
     c.lineTo(tx + TR, ty);
     c.moveTo(tx, ty - TR);
     c.lineTo(tx, ty + TR);
+    c.strokeStyle = '#50637b';
     c.stroke();
-    const ex = S.attErr[0], ey = S.attErr[1];
+    c.font = '10px Arial, sans-serif';
+    c.textAlign = 'center';
+    c.lineWidth = 3;
+    for (const [d, a] of [
+      [0.1, 2.51],
+      [1, 4.07],
+      [10, -0.69],
+    ]) {
+      const x = tx + Math.cos(a) * rr(d),
+        y = ty + Math.sin(a) * rr(d) + 3;
+      c.strokeStyle = '#15263d';
+      c.strokeText(d + '°', x, y);
+      c.fillStyle = '#c0cfe5';
+      c.fillText(d + '°', x, y);
+    }
+    c.lineWidth = 1;
+    const ex = S.attErr[0],
+      ey = S.attErr[1];
     const mag = Math.hypot(ex, ey);
     const rad = rr(S.attErrAngle);
     const ang = Math.atan2(-ey, ex);
-    const px = tx + (mag > 1e-9 ? Math.cos(ang) : 0) * rad, pyy = ty + (mag > 1e-9 ? Math.sin(ang) : 0) * rad;
+    const px = tx + (mag > 1e-9 ? Math.cos(ang) : 0) * rad,
+      pyy = ty + (mag > 1e-9 ? Math.sin(ang) : 0) * rad;
     const good = S.attErrAngle < 0.1;
     c.fillStyle = good ? '#5fffc4' : S.attErrAngle < 2 ? '#ffc266' : '#ff5e78';
     c.shadowColor = c.fillStyle;
@@ -321,9 +373,13 @@ class Adi {
     c.arc(px, pyy, 4, 0, Math.PI * 2);
     c.fill();
     c.shadowBlur = 0;
-    c.fillStyle = '#e9f6ff';
+    c.fillStyle = '#bbcade';
     c.textAlign = 'center';
-    c.fillText(`误差 ${S.attErrAngle < 0.1 ? (S.attErrAngle * 3600).toFixed(1) + '″' : S.attErrAngle.toFixed(3) + '°'}`, tx, H - 4);
+    c.font = '12px "Microsoft YaHei", sans-serif';
+    c.fillText('地平仪 · LVLH', cx, 145);
+    const err = S.attErrAngle < 0.1 ? f(S.attErrAngle * 3600, 1) + '″' : f(S.attErrAngle, 2) + '°';
+    c.fillText('指向误差  ' + err, tx, 145);
+    return { roll, pitch, yaw };
   }
 }
 
@@ -331,25 +387,40 @@ function tabAttitude(): Tab {
   const adi = new Adi();
   const kv = kvGrid([
     { k: 'mode', label: '工作模式', wide: true },
-    { k: 'err', label: '指向误差', unit: '°' },
-    { k: 'w', label: '角速度模', unit: '°/s' },
-    { k: 'wx', label: 'ωx', unit: '°/s' },
-    { k: 'wy', label: 'ωy', unit: '°/s' },
-    { k: 'wz', label: 'ωz', unit: '°/s' },
     { k: 'law', label: '控制律' },
+    { k: 'err', label: '指向误差', unit: '°' },
+    { k: 'roll', label: '滚转角', unit: '°' },
+    { k: 'pitch', label: '俯仰角', unit: '°' },
+    { k: 'yaw', label: '偏航角', unit: '°' },
     { k: 'est', label: '估计误差', unit: '″' },
+    { k: 'wx', label: '角速度 X', unit: '°/s' },
+    { k: 'wy', label: '角速度 Y', unit: '°/s' },
+    { k: 'wz', label: '角速度 Z', unit: '°/s' },
+    { k: 'w', label: '角速度模', unit: '°/s' },
+  ]);
+  const estimate = kvGrid([
     { k: 'sig', label: '估计 1σ', unit: '″' },
-    { k: 'bias', label: '陀螺零偏估计', unit: '°/h', wide: true },
+    { k: 'bias', label: '陀螺零偏估计 · X / Y / Z', unit: '°/h', wide: true },
+    { k: 'truth', label: '陀螺零偏真值 · X / Y / Z', unit: '°/h', wide: true },
   ]);
   const pills = h('div', { class: 'pills' });
   return {
     id: 'att',
     label: '姿态',
-    el: h('div', {}, adi.cv, kv.el, h('div', { class: 'sub', text: '敏感器' }), pills),
+    el: h(
+      'div',
+      { class: 'att-telemetry' },
+      h('div', { class: 'att-core' }, adi.cv, kv.el),
+      h('div', { class: 'att-sensors' }, h('em', { text: '敏感器' }), pills),
+      estimate.el,
+    ),
     update(tm) {
       const S = tm.sat;
       if (!S) return;
-      adi.draw(S);
+      const angle = adi.draw(S);
+      kv.set('roll', f(angle.roll, 2));
+      kv.set('pitch', f(angle.pitch, 2));
+      kv.set('yaw', f(angle.yaw, 2));
       kv.set('mode', `${ATT_MODE_NAMES[S.mode]}${S.autoSeq ? ' · 自动序列' : ''}`);
       kv.set('err', f(S.attErrAngle, 4), S.attErrAngle < 0.1 ? 'good' : S.attErrAngle > 5 ? 'bad' : 'warn');
       const wm = Math.hypot(...S.w);
@@ -359,8 +430,9 @@ function tabAttitude(): Tab {
       kv.set('wz', f(S.w[2], 4));
       kv.set('law', S.law);
       kv.set('est', S.estimatorReady ? f(S.estErr, 1) : '未初始化', S.estErr > 60 ? 'warn' : '');
-      kv.set('sig', f(Math.hypot(...S.estSigma), 1));
-      kv.set('bias', `${S.biasEst.map((x) => f(x, 2)).join(' / ')}  (真值 ${S.biasTrue.map((x) => f(x, 2)).join(' / ')})`);
+      estimate.set('sig', f(Math.hypot(...S.estSigma), 1));
+      estimate.set('bias', S.biasEst.map((x) => f(x, 2)).join(' / '));
+      estimate.set('truth', S.biasTrue.map((x) => f(x, 2)).join(' / '));
       const html =
         `<span class="pill ${S.stHeads[0] ? 'on' : ''}">星敏 A</span><span class="pill ${S.stHeads[1] ? 'on' : ''}">星敏 B</span>` +
         `<span class="pill on">陀螺</span><span class="pill ${S.illum > 0.05 ? 'on' : ''}">太阳敏感器</span><span class="pill on">磁强计</span>` +
@@ -387,7 +459,15 @@ function tabActuators(): Tab {
     { k: 'srp', label: '光压', unit: 'μN·m' },
     { k: 'mag', label: '剩磁', unit: 'μN·m' },
   ]);
-  el.append(h('div', { class: 'sub', text: '反作用飞轮（金字塔构型）' }), wheels, kv.el, h('div', { class: 'sub', text: '磁力矩器 A·m²' }), ...mtq.map((m) => m.el), h('div', { class: 'sub', text: '环境扰动力矩' }), dist.el);
+  el.append(
+    h('div', { class: 'sub', text: '反作用飞轮（金字塔构型）' }),
+    wheels,
+    kv.el,
+    h('div', { class: 'sub', text: '磁力矩器 A·m²' }),
+    ...mtq.map((m) => m.el),
+    h('div', { class: 'sub', text: '环境扰动力矩' }),
+    dist.el,
+  );
   const nrm = (v: number[]) => Math.hypot(...v);
   return {
     id: 'act',
@@ -402,7 +482,14 @@ function tabActuators(): Tab {
         wheelBars.push(b);
         wheels.append(b.el);
       }
-      S.wheelH.forEach((hh, i) => wheelBars[i].set(hh / hMax, `RW${i + 1}  ${f(S.wheelRpm[i], 0)} rpm`, `${f(hh, 2)} N·m·s`, Math.abs(hh) > 0.9 * hMax ? 'bad' : ''));
+      S.wheelH.forEach((hh, i) =>
+        wheelBars[i].set(
+          hh / hMax,
+          `RW${i + 1}  ${f(S.wheelRpm[i], 0)} rpm`,
+          `${f(hh, 2)} N·m·s`,
+          Math.abs(hh) > 0.9 * hMax ? 'bad' : '',
+        ),
+      );
       kv.set('h', f(S.hTotal, 3));
       kv.set('sat', S.wheelSat ? '卸载中' : '正常', S.wheelSat ? 'warn' : 'good');
       kv.set('rcs', S.rcsOn ? `点火 ${f(nrm(S.tauRcs), 2)} N·m` : '待机', S.rcsOn ? 'warn' : '');
@@ -431,14 +518,31 @@ function tabPower(): Tab {
   return {
     id: 'pwr',
     label: '电源测控',
-    el: h('div', {}, h('div', { class: 'sub', text: '蓄电池' }), soc.el, kv.el, h('div', { class: 'sub', text: '地面站可见性' }), st),
+    el: h(
+      'div',
+      {},
+      h('div', { class: 'sub', text: '蓄电池' }),
+      soc.el,
+      kv.el,
+      h('div', { class: 'sub', text: '地面站可见性' }),
+      st,
+    ),
     update(tm) {
       const S = tm.sat;
       if (!S) return;
-      soc.set(S.power.soc, `SOC ${f(S.power.soc * 100, 1)} %`, S.power.gen > S.power.load ? '充电' : '放电', S.power.soc < 0.3 ? 'bad' : '');
+      soc.set(
+        S.power.soc,
+        `SOC ${f(S.power.soc * 100, 1)} %`,
+        S.power.gen > S.power.load ? '充电' : '放电',
+        S.power.soc < 0.3 ? 'bad' : '',
+      );
       kv.set('gen', f(S.power.gen, 0));
       kv.set('load', f(S.power.load, 0));
-      kv.set('illum', S.illum > 0.99 ? '日照' : S.illum < 0.01 ? '地影' : `半影 ${f(S.illum * 100, 0)}%`, S.illum < 0.01 ? 'warn' : 'good');
+      kv.set(
+        'illum',
+        S.illum > 0.99 ? '日照' : S.illum < 0.01 ? '地影' : `半影 ${f(S.illum * 100, 0)}%`,
+        S.illum < 0.01 ? 'warn' : 'good',
+      );
       kv.set('sada', f(S.sada, 1));
       kv.set('mass', f(S.mass, 1));
       kv.set('prop', f(S.prop, 2));

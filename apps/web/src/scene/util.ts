@@ -22,7 +22,7 @@ export function canvasTex(w: number, h: number, draw: (c: CanvasRenderingContext
   cv.width = w;
   cv.height = h;
   // 这些纹理只生成一次，绘制过程中需要同步读回像素来添加涂层颗粒。
-  draw(cv.getContext('2d',{willReadFrequently:true})!, w, h);
+  draw(cv.getContext('2d', { willReadFrequently: true })!, w, h);
   const t = new THREE.CanvasTexture(cv);
   if (srgb) t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 8;

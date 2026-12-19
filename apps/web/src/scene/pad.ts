@@ -18,9 +18,11 @@ export class LaunchSite {
   private readonly arms: T.Group[];
   private readonly hoist: T.Group;
   private readonly clamps: T.Group[];
+  private readonly stopAngle: number;
   private readonly paint = padFinishes();
   private readonly effects: PadEffects;
   readonly apron: ApronLight;
+  readonly opening: number;
   private readonly lights: T.SpotLight[] = [];
   private readonly reflected: T.PointLight[] = [];
   private readonly up: T.Vector3;
@@ -44,12 +46,14 @@ export class LaunchSite {
     this.enu.scale.setScalar(0.001);
     this.frame.add(this.enu);
     const { root, arms, hoist } = tower(this.paint, H, g);
-    const { decks, clamps, opening } = launchTable(this.paint, g);
+    const { decks, clamps, opening, stopAngle } = launchTable(this.paint, g);
+    this.stopAngle = stopAngle;
     this.hoist = hoist;
     this.arms = arms;
     this.stroke = g.boosters ? g.boosters.diameter + 0.37 : 0.62;
     this.clamps = clamps;
     this.ground = landscape(siteId, sky);
+    this.opening = opening;
     this.effects = new PadEffects(opening, g, H);
     this.apron = new ApronLight(Math.sqrt(g.diameter / 3.35), g.stages[0].solid ? 0 : -3);
     this.station.add(this.apron.mesh);
@@ -68,7 +72,7 @@ export class LaunchSite {
       lamp.target.position.set(0, H * (s < 0 ? 0.62 : 0.48), 0);
       this.lights.push(lamp);
       this.station.add(lamp, lamp.target);
-      const reflection = new T.PointLight(0xff993e, 0, 0.025, 1.48);
+      const reflection = new T.PointLight(0xff9637, 0, 0.041, 1.48);
       reflection.position.set(s * 9, -2.51, 0.18);
       this.reflected.push(reflection);
       this.station.add(reflection);
@@ -98,13 +102,15 @@ export class LaunchSite {
       a.position.x = 4.41 - (i === 0 ? this.stroke : 0.64) * ease(t, start, start + 1.46);
       a.rotation.y = -1.47 * ease(t, start + 1.21, start + 4.3);
     });
-    this.clamps.forEach((a) => (a.rotation.x = 2.31 * ease(t, -0.08, 0.47)));
+    this.clamps.forEach((a) => (a.rotation.x = this.stopAngle * ease(t, -0.054, 0.435)));
     const blink = Math.cos(clock * 4.7);
     this.paint.beacon.color.setRGB(0.41 + 4.6 * ease(blink, 0.45, 0.83), 0.017, 0.002);
     this.paint.lamp.color.setRGB(1.08 + 5.9 * dusk, 0.95 + 5.6 * dusk, 0.76 + 4.9 * dusk);
     this.lights.forEach((l, i) => (l.intensity = (i ? 0.0176 : 0.028) * dusk));
     this.reflected.forEach(
-      (l, i) => (l.intensity = 0.021 * thrust * (0.81 + 0.19 * Math.sin(t * 39 + i * 4)) * (1 - ease(t, 1.64, 4.27))),
+      (l, i) =>
+        (l.intensity =
+          (0.028 + 0.016 * ease(t, 0, 0.25)) * thrust * (0.91 + 0.117 * Math.sin(t * 39 + i * 4)) * (1 - ease(t, 1.64, 4.27))),
     );
     this.effects.update(t, clock, day, enabled);
     if (lift < 6000) this.apron.update(t, day, sun, this.enu, thrust / (1 + Math.pow(lift / 79, 2)), enabled);

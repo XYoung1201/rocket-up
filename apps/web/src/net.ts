@@ -52,6 +52,7 @@ export class Store {
   orbitPath: Vec3[] = [];
   groundFuture: number[][] = [];
   hist: HistSample[] = [];
+  peakDynQ = 0; // 遥测峰值（Pa），关闭面板后继续记录。
   track: [number, number][] = [];
   impacts: { lat: number; lon: number; label: string }[] = [];
   private lastHistT = -1e9;
@@ -93,6 +94,9 @@ export class Store {
     this.send({ type: 'command', command });
   }
   configure(config: unknown) {
+    if(!this.connected || this.tm?.phase && this.tm.phase!=='PRELAUNCH')return;
+    this.planning = true;
+    this.emit('plan');
     this.send({ type: 'configure', config });
   }
 
@@ -101,6 +105,7 @@ export class Store {
     this.tm = null;
     this.events = [];
     this.hist = [];
+    this.peakDynQ = 0;
     this.track = [];
     this.impacts = [];
     this.orbitPath = [];
@@ -111,6 +116,8 @@ export class Store {
   private onMsg(m: any) {
     switch (m.type) {
       case 'hello':
+        this.planning = !m.plan;
+        this.warp = m.warp ?? 1;
         this.sessionId = m.sessionId;
         this.catalog = m.catalog;
         this.config = m.config;
@@ -119,6 +126,7 @@ export class Store {
         this.plan = m.plan;
         this.resetLocal();
         this.emit('config');
+        this.emit('reset');
         break;
       case 'reset':
         this.config = m.config;
@@ -158,10 +166,11 @@ export class Store {
         this.effWarp = m.effWarp;
         this.running = m.running;
         // 中止倒计时或重置后不能在旧任务和复位后的工位之间反向插值。
-        if (this.tm && tm.t < this.tm.t) this.frames = [];
+        if (this.tm && (tm.t < this.tm.t || (tm.phase === 'COUNTDOWN' && tm.t - this.tm.t > 2.5))) this.frames = [];
         this.frames.push({ recv: performance.now(), tm });
         if (this.frames.length > 8) this.frames.shift();
         this.tm = tm;
+        if (tm.rocket) this.peakDynQ = tm.t <= 0 ? 0 : Math.max(this.peakDynQ, tm.rocket.dynQ);
         if (m.events?.length) {
           for (const e of m.events as SimEvent[]) {
             this.events.push(e);
@@ -226,6 +235,12 @@ export class Store {
     for (let i = fr.length - 1; i > 0; i--) {
       if (fr[i - 1].recv <= tq) {
         const a = fr[i - 1], b = fr[i];
+        // 暂停后仍会收到同一时刻的遥测。对相等的端点作加权和可能产生
+        // 1 ulp 的时间回退，令烟迹被当成复位清空。直接取延时窗口内的原帧。
+        if (a.tm.t === b.tm.t) {
+          const tm = tq < b.recv ? a.tm : b.tm;
+          return { a: tm, b: tm, f: 0 };
+        }
         const f = Math.min(1, Math.max(0, (tq - a.recv) / Math.max(1, b.recv - a.recv)));
         return { a: a.tm, b: b.tm, f };
       }

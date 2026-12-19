@@ -227,7 +227,7 @@ export class RocketModel {
     }
     return centers.map(([x, z], j) => {
       engine(hw, m, x, z, exit, h, s.solid);
-      const len = Math.min(stage > 0 ? 17 : 41, exit * (s.solid ? 59 : stage > 0 ? 27 : 44));
+      const len = Math.min(stage > 0 ? 17 : 64, exit * (s.solid ? 94 : stage > 0 ? 28 : 64));
       const jet = new Exhaust(exit * 0.965, len, s.flame, s.flameCore, s.fuel, seed * 0.315 + j * 0.727);
       jet.mesh.position.set(x, 0.019, z);
       this.plumes.push({ stage, jet });
@@ -342,7 +342,8 @@ export class RocketModel {
     const boosterPower = st.boostersBurning ? (frac > 0.15 ? 1 + 0.08 * (frac - 0.5) : 0.35 + (0.65 * frac) / 0.15) : 0;
     for (const { stage, jet } of this.plumes) {
       const power = stage < 0 ? boosterPower : stage === st.stage && st.engineOn ? st.throttle : 0;
-      jet.update(power, vacuum, t);
+      const since = stage > 0 ? Infinity : stage === 0 && !this.geom.stages[0].solid ? t + 3 : t;
+      jet.update(power, vacuum, t, since);
     }
   }
 

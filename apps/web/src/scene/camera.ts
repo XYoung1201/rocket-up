@@ -11,14 +11,27 @@ export type CamMode = 'pad' | 'chase' | 'orbit' | 'sat' | 'engine' | 'wide';
 
 const clamp = T.MathUtils.clamp;
 const lerp = T.MathUtils.lerp;
+const PAD_AZ = 1.79,
+  PAD_EL = 0.13;
 
-/** 构图区域保留顶栏、遥测卡和地图占用的空间，折叠面板后再归中。 */
+/** 地面固定机位的短促振动。相位来自任务时间；暂停时冻结，复位后可重现。 */
+export function padVibration(t: number, meters: number, solid: boolean) {
+  const local = t - meters / 343;
+  const pulse = (age: number) => ease(age, 0, 0.079) * Math.exp(-Math.max(0, age) * 3.18);
+  const ignition = solid ? 0 : 0.68 * pulse(local + 2.91);
+  const amplitude = ignition + 1.3 * pulse(local) + 0.26 * ease(local, -0.08, 0.18) * (1 - ease(local, 0.5, 2.42));
+  const x = 0.63 * Math.sin(local * 58) + 0.37 * Math.sin(local * 103 + 1.55);
+  const y = 0.71 * Math.sin(local * 71 + 0.08) + 0.29 * Math.sin(local * 121);
+  return { x: amplitude * x * 0.00071, y: amplitude * y * 0.00131 };
+}
+
+/** 从实际取景框读取可用空间，桌面和紧凑布局使用同一个透视中心。 */
 export class FlightCamera {
   camera = new T.PerspectiveCamera(44, 1, 0.000025, 5e7);
   mode: CamMode = 'pad';
   focusPos = new T.Vector3();
-  az = 1.79;
-  el = 0.13;
+  az = PAD_AZ;
+  el = PAD_EL;
   dist = 0;
   orbitDist = R * 3.42;
   private orbitStart = true;
@@ -31,11 +44,10 @@ export class FlightCamera {
   private activeCenter = 0;
   private viewFrame = new T.Vector4();
   private targetFrame = new T.Vector4();
-  private top = document.getElementById('topbar')!;
-  private dock = document.getElementById('dock')!;
-  private rail = document.getElementById('rail')!;
-  private flyout = document.getElementById('flyout')!;
-  private card = document.getElementById('telemetry')!;
+  /** 实际可见的像素边界。只对取景中心做缓动，不在动画的每一帧重建帧缓冲。 */
+  protected crop = new T.Vector4();
+  private viewport = document.getElementById('stage')!;
+  private reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)');
 
   constructor(canvas: HTMLCanvasElement) {
     const points = new Map<number, T.Vector2>();
@@ -58,14 +70,13 @@ export class FlightCamera {
         return;
       }
       p.set(e.clientX, e.clientY);
-      if (this.mode === 'pad') this.setMode('chase');
       this.manual = true;
       this.transfer = null;
       if (e.shiftKey || e.buttons === 2) {
         const limit = Math.max(1, this.zoom) * 0.68;
         this.pan = clamp(this.pan + (dy / Math.max(250, innerHeight)) * this.zoom, -limit, limit);
       } else {
-        this.az -= dx * 0.005;
+        this.az += dx * 0.005;
         this.el = clamp(this.el + dy * 0.004, -1.47, 1.47);
       }
     });
@@ -120,8 +131,8 @@ export class FlightCamera {
       this.az = 1.77;
       this.el = 0.214;
     } else {
-      this.az = 1.79;
-      this.el = 0.13;
+      this.az = PAD_AZ;
+      this.el = PAD_EL;
     }
   }
 
@@ -143,16 +154,13 @@ export class FlightCamera {
     const rect = this.targetFrame;
     rect.set(0, 0, w, h);
     if (!hidden) {
-      const l = this.flyout.classList.contains('hidden') ? this.rail : this.flyout;
-      const left = l.offsetWidth + l.offsetLeft + 8;
-      const right = this.card.offsetWidth ? this.card.offsetLeft - 8 : w;
-      if (right - left > Math.min(w * 0.25, 275)) {
-        rect.x = left;
-        rect.z = right;
-      }
-      rect.y = this.top.offsetHeight + 4;
-      rect.w = Math.max(h * 0.36, this.dock.offsetTop - 8);
+      const { left, top, right, bottom } = this.viewport.getBoundingClientRect();
+      if (right > left && bottom > top) rect.set(left, top, right, bottom);
+      else if (this.fitted) rect.set(this.crop.x, this.crop.y, this.crop.x + this.crop.z, this.crop.y + this.crop.w);
     }
+    const x = Math.floor(rect.x),
+      y = Math.floor(rect.y);
+    this.crop.set(x, y, Math.ceil(rect.z) - x, Math.ceil(rect.w) - y);
     this.viewFrame.lerp(rect, this.fitted ? 1 - Math.exp(-dt * 11) : 1);
     this.fitted = true;
     const f = this.viewFrame;
@@ -309,9 +317,21 @@ export class FlightCamera {
         padTarget.addScaledVector(west, H * 0.072 * KM * (1 - ease(t, 0, 8)));
         const padDir = ground.clone().sub(padTarget);
         const range = padDir.length();
+        if (!this.manual && !(this.reducedMotion && this.reducedMotion.matches) && t > -3 && t < 3) {
+          const shock = padVibration(t, H * Math.hypot(0.48, 0.17, 1.55), rocket.geom.stages[0].solid);
+          frame.dx += shock.x * frame.height;
+          frame.dy += shock.y * frame.height;
+        }
         const padHeight = H * KM * (1.415 + 0.176 * ease(t, 0, 5.5));
-        const angle = new T.Quaternion().setFromUnitVectors(padDir.normalize(), dir);
+        // 先求无人操作时的机位，再把手势的增量叠加上去。第一像素不切镜，
+        // 缩放和拖动都保留，过渡到跟随后两套坐标在 k=1 处恰好重合。
+        const angle = new T.Quaternion().setFromUnitVectors(padDir.normalize(), offset(PAD_AZ, PAD_EL));
         padDir.applyQuaternion(new T.Quaternion().slerp(angle, k));
+        if (this.manual) {
+          const heading = Math.atan2(padDir.dot(right), padDir.dot(fwd));
+          const elevation = Math.asin(clamp(padDir.dot(up), -1, 1));
+          padDir.copy(offset(heading + this.az - PAD_AZ, clamp(elevation + this.el - PAD_EL, -1.47, 1.47)));
+        }
         target.lerp(padTarget, 1 - k);
         cam.position.copy(target).addScaledVector(padDir, lerp(range, d, k));
         tangent = lerp(padHeight * 0.5 * this.zoom, tangent * d, k) / Math.max(0.0001, cam.position.distanceTo(target));
@@ -332,7 +352,7 @@ export class FlightCamera {
     cam.lookAt(target);
     cam.near = clamp(cam.position.distanceTo(target) * 0.0005, 0.000015, 0.8);
     cam.fov = clamp(2 * T.MathUtils.radToDeg(Math.atan((tangent * innerHeight) / Math.max(36, viewHeight))), 0.35, 116);
-    cam.setViewOffset(innerWidth, innerHeight, frame.dx, frame.dy, innerWidth, innerHeight);
+    cam.setViewOffset(innerWidth, innerHeight, frame.dx + this.crop.x, frame.dy + this.crop.y, this.crop.z, this.crop.w);
     cam.updateMatrixWorld(true);
   }
 }

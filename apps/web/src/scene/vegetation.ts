@@ -1,7 +1,66 @@
 /** 远处树冠。每个林丛由若干深度独立的树冠组成，法线重建和叶缘噪声共享太阳方向。 */
 import * as T from 'three';
 import { rand } from './util';
-import { noiseMap } from './noise';
+/** 用固定种子的分枝生成 16 种树冠。RG 是朝向，B 是遮蔽和叶色变化，A 保留枝间缝隙。
+ * 深度只在初始化时用来选出前排枝叶，GPU 每个片元只需一次带 mip 的采样。 */
+function makeCrowns() {
+  const tile = 128,
+    size = 4 * tile;
+  const pixels = new Uint8ClampedArray(size * size * 4);
+  const depth = new Float32Array(size * size).fill(-Infinity);
+  const random = rand(99494);
+  for (let i = 0; i < 16; i++) {
+    const x0 = (i % 4) * tile,
+      y0 = Math.floor(i / 4) * tile;
+    const width = 0.86 + 0.14 * random();
+    const height = 0.87 + 0.13 * random();
+    const skew = (random() - 0.5) * 0.23;
+    for (let j = 0; j < 39; j++) {
+      const a = j * 2.39996 + random() * 0.51;
+      const r = 0.67 * Math.sqrt((j + random()) / 39);
+      const y = r * Math.sin(a) * height;
+      const x = r * Math.cos(a) * width + skew * y;
+      const z = Math.sqrt(0.52 - r * r) * (0.41 + 0.42 * random());
+      const radius = (0.16 + random() * 0.145) * (1.1 - 0.42 * r);
+      const shade = 0.6 + 0.38 * random();
+      // 枝端的每簇小叶均有独立的法线和明暗，外轮廓比树心更疏。
+      for (let m = 0; m < 205; m++) {
+        const b = random() * Math.PI * 2;
+        const d = Math.sqrt(random());
+        const u = Math.cos(b) * d,
+          v = Math.sin(b) * d;
+        const cx = 64 * (1 + x + u * radius * 1.19),
+          cy = 64 * (1 + y + v * radius);
+        const front = Math.sqrt(1 - d * d);
+        const cz = z + radius * (front + 0.49 * random());
+        const span = 0.54 + random() * 1.77 * (1.11 - 0.34 * d);
+        const nx = 128 + 75 * x + 53 * u + (random() - 0.5) * 86;
+        const ny = 132 + 79 * y + 68 * v + (random() - 0.5) * 98;
+        const lum = (0.53 + 0.59 * random()) * (0.27 + 0.84 * front) * shade * (0.62 + cz * 0.55);
+        for (let l = Math.max(1, Math.floor(cy - span)); l <= Math.min(tile - 2, cy + span); l++) {
+          for (let k = Math.max(1, Math.floor(cx - span)); k <= Math.min(tile - 2, cx + span); k++) {
+            const q = ((k - cx) ** 2 + 1.6 * (l - cy) ** 2) / (span * span);
+            if (q > 1) continue;
+            const p = (y0 + l) * size + x0 + k;
+            if (depth[p] > cz) continue;
+            depth[p] = cz;
+            pixels[p * 4] = nx;
+            pixels[p * 4 + 1] = ny;
+            pixels[p * 4 + 2] = lum * (230 - 72 * q);
+            pixels[p * 4 + 3] = 255;
+          }
+        }
+      }
+    }
+  }
+  const map = new T.DataTexture(new Uint8Array(pixels.buffer), size, size);
+  map.minFilter = T.LinearMipmapLinearFilter;
+  map.magFilter = T.LinearFilter;
+  map.generateMipmaps = true;
+  map.needsUpdate = true;
+  return map;
+}
+const crowns = makeCrowns();
 
 export interface SkyLight {
   day: T.IUniform<number>;
@@ -35,6 +94,7 @@ void main(){
     vec2 vertical=up.xy/max(.001,length(up.xy));
     if(length(vertical)<.85)vertical=vec2(0.,1.);
     vec2 side=vec2(vertical.y,-vertical.x);
+    light=vec3(dot(light.xy,side),dot(light.xy,vertical),light.z);
     float width=radius*(1.03+variation.z*.36);
     float height=mix(radius*(.98+.31*variation.y),width,up.z*up.z);
     eye.xy+=(side*width*plane.x+vertical*height*plane.y)*.00132;
@@ -49,7 +109,7 @@ const fragmentShader = /* glsl */ `
 varying vec2 plane;
 varying vec3 leaf,light;
 varying float range;
-uniform sampler2D noiseMap;
+uniform sampler2D crowns;
 uniform float day,arid;
 void main(){
   float r=length(plane);
@@ -57,21 +117,20 @@ void main(){
     if(r>.98)discard;
     gl_FragColor=vec4(.008,.016,.011,.64*(1.-smoothstep(.21,.98,r))*(1.-smoothstep(.59,1.84,range)));
   #else
-    vec2 uv=plane*.269+leaf.yz*3.46;
-    vec3 n=texture2D(noiseMap,uv).rgb-.5;
-    vec3 detail=texture2D(noiseMap,3.87*uv).gba-.5;
-    float d=r+dot(n,vec3(.69,.37,.18))+.12*detail.x+.148*detail.z;
-    if(d>.82||r>1.)discard;
-    float alpha=1.-smoothstep(.72,.82,d);
-    float h=sqrt(max(0.,1.-r*r));
-    vec3 normal=normalize(vec3(plane,h)+.82*n+.49*detail);
-    float ndl=clamp(.48+.61*dot(normal,light),.048,1.);
-    float ao=smoothstep(-1.,.72,plane.y+.416*h);
-    float lum=(.56+.68*leaf.y)*(1.+n.b*.64+.61*detail.r+.39*detail.z);
-    vec3 deep=mix(vec3(.009,.034,.018),vec3(.073,.065,.029),arid);
-    vec3 top=mix(vec3(.123,.169,.041),vec3(.242,.202,.061),arid);
-    vec3 foliage=mix(deep,top,((.75*ao+.25)+.36*n.r)*(.27+.68*leaf.x+.23*detail.g));
-    foliage*=lum*(.34+.86*ndl)*(.36+.73*ao)*(.035+.965*day);
+    vec2 cell=floor(fract(leaf.zy*17.3)*4.);
+    vec4 sampleLeaf=texture2D(crowns,(cell+.5+.5*plane)*.25);
+    if(sampleLeaf.a<.31)discard;
+    float alpha=smoothstep(.31,.73,sampleLeaf.a);
+    vec3 packedLeaf=sampleLeaf.rgb/sampleLeaf.a;
+    vec2 n=2.*packedLeaf.rg-1.;
+    vec3 normal=normalize(vec3(n,sqrt(max(.016,1.-dot(n,n)))));
+    float ndl=clamp(.36+.85*dot(normal,light),.025,1.);
+    float ao=smoothstep(-.92,.43,plane.y+.127);
+    float lum=(.63+.64*leaf.y)*(.21+1.65*packedLeaf.b);
+    vec3 deep=mix(vec3(.012,.036,.018),vec3(.073,.065,.029),arid);
+    vec3 top=mix(vec3(.105,.151,.039),vec3(.242,.202,.061),arid);
+    vec3 foliage=mix(deep,top,((.57*ao+.43)+.2*n.y)*(.21+.65*leaf.x+.15*packedLeaf.b));
+    foliage*=lum*(.36+.865*ndl)*(.38+.72*ao)*(.035+.965*day);
     vec3 air=mix(vec3(.004,.008,.02),vec3(.462,.693,.894),day);
     float mist=1.-exp(-range*.368);
     gl_FragColor=vec4(mix(foliage,air,mist),alpha);
@@ -118,7 +177,7 @@ export function forest(site: string, light: SkyLight, coast: T.Vector2) {
   geo.setAttribute('variation', new T.InstancedBufferAttribute(new Float32Array(variation), 3));
   for (const ground of [true, false]) {
     const mat = new T.ShaderMaterial({
-      uniforms: { ...light, noiseMap: { value: noiseMap }, arid: { value: +arid } },
+      uniforms: { ...light, crowns: { value: crowns }, arid: { value: +arid } },
       vertexShader,
       fragmentShader,
       defines: ground ? { GROUND: 1 } : {},

@@ -1,228 +1,243 @@
-/** 星下点地图：昼夜分界（日下点）、测控站可见圈、历史 / 预测星下点、残骸落区、发射场 */
+/** 航迹、测控站、昼夜分界与落区共用一个投影，地图始终跟随当前飞行器。 */
 import type { Telemetry } from '@rocket-up/core';
 import { store } from '../net';
+import { groundProjection, footprint, rad, deg } from './projection';
+
+const gold = '#ffc75a',
+  pathBlue = '#bddcff',
+  stationGreen = '#70e0bb';
+const coord = (x: number, minus: string, plus: string) => Math.abs(x).toFixed(2) + '°' + (x < 0 ? minus : plus);
 
 export class GroundMap {
   private ctx: CanvasRenderingContext2D;
-  private img = new Image();
-  private base: HTMLCanvasElement | null = null;
+  private mask = new Image();
+  private relief = new Image();
+  private base?: HTMLCanvasElement;
   constructor(private cv: HTMLCanvasElement) {
     this.ctx = cv.getContext('2d')!;
-    this.img.src = '/textures/land_mask.webp';
-    this.img.onload = () => (this.base = null);
+    this.mask.src = '/textures/land_mask.webp';
+    this.relief.src = '/textures/earth_daymap.webp';
   }
 
-  private off = document.createElement('canvas');
-  private octx = this.off.getContext('2d')!;
-  private wctx: CanvasRenderingContext2D = this.octx;
-
-  /** 地图以 2:1 等距圆柱投影绘制在离屏画布上，再沿经度方向循环平铺铺满停靠区，并以当前星下点居中 */
-  draw(tm: Telemetry | null) {
-    const cv = this.cv;
-    const dpr = Math.min(devicePixelRatio, 2);
-    const W = cv.clientWidth, H = cv.clientHeight;
-    if (!W || !H) return;
-    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
-      cv.width = Math.round(W * dpr);
-      cv.height = Math.round(H * dpr);
-    }
-    // 地图宽度至少占停靠区 62%，纬度方向超出部分随当前纬度平移
-    const mw = Math.max(H * 2, W * 0.62), mh = mw / 2;
-    if (this.off.width !== Math.round(mw * dpr)) {
-      this.off.width = Math.round(mw * dpr);
-      this.off.height = Math.round(mh * dpr);
-      this.base = null;
-    }
-    this.octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.drawWorld(tm, mw, mh, dpr);
-    const c = this.ctx;
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.fillStyle = '#020812';
-    c.fillRect(0, 0, W, H);
-    const lonC = tm?.sat ? tm.sat.lon : tm?.rocket ? tm.rocket.lon : store.site?.lon ?? 0;
-    this.centerLon = isNaN(this.centerLon) ? lonC : this.centerLon + wrap(lonC - this.centerLon) * 0.08;
-    const x0 = W / 2 - ((this.centerLon + 180) / 360) * mw;
-    const latC = tm?.sat ? tm.sat.lat : tm?.rocket ? tm.rocket.lat : store.site?.lat ?? 0;
-    const yWant = H / 2 - ((90 - latC) / 180) * mh;
-    this.yOff = this.yOff === null ? yWant : this.yOff + (yWant - this.yOff) * 0.08;
-    const y0 = Math.min(0, Math.max(H - mh, this.yOff));
-    for (let k = Math.floor(-x0 / mw) - 1; x0 + k * mw < W; k++) c.drawImage(this.off, x0 + k * mw, y0, mw, mh);
-    // 左右渐隐，提示循环
-    if (mw < W) {
-      for (const [x, dir] of [[0, 1], [W, -1]] as const) {
-        const g = c.createLinearGradient(x, 0, x + dir * 60, 0);
-        g.addColorStop(0, 'rgba(2,8,18,0.85)');
-        g.addColorStop(1, 'rgba(2,8,18,0)');
-        c.fillStyle = g;
-        c.fillRect(Math.min(x, x + dir * 60), 0, 60, H);
-      }
-    }
-  }
-  private centerLon = NaN;
-
-  /** 数字风格底图：海陆掩膜采样为等间距点阵 + 海岸线描边，与三维数字地球一致 */
-  private buildBase(mw: number, mh: number, dpr: number) {
-    const W = Math.round(mw * dpr), H = Math.round(mh * dpr);
+  private buildBase(w: number) {
+    // 只在分辨率变化时将本地地形图和海岸线合成一次，避免实时读回 GPU。
     const out = document.createElement('canvas');
-    out.width = W;
-    out.height = H;
-    const b = out.getContext('2d')!;
-    b.fillStyle = '#030a16';
-    b.fillRect(0, 0, W, H);
-    const step = Math.max(3, Math.round(3.2 * dpr));
-    const cols = Math.floor(W / step), rows = Math.floor(H / step);
-    const sm = document.createElement('canvas');
-    sm.width = cols * 2;
-    sm.height = rows * 2;
-    const sx = sm.getContext('2d', { willReadFrequently: true })!;
-    sx.drawImage(this.img, 0, 0, sm.width, sm.height);
-    const px = sx.getImageData(0, 0, sm.width, sm.height).data;
-    const at = (x: number, y: number) => px[(Math.min(sm.height - 1, Math.max(0, y)) * sm.width + Math.min(sm.width - 1, Math.max(0, x))) * 4] / 255;
-    const r = step * 0.36;
-    for (let j = 0; j < rows; j++)
-      for (let i = 0; i < cols; i++) {
-        const v = at(i * 2 + 1, j * 2 + 1);
-        const cx = i * step + step / 2, cy = j * step + step / 2;
-        if (v > 0.5) {
-          const coast = at(i * 2 - 1, j * 2 + 1) < 0.5 || at(i * 2 + 3, j * 2 + 1) < 0.5 || at(i * 2 + 1, j * 2 - 1) < 0.5 || at(i * 2 + 1, j * 2 + 3) < 0.5;
-          b.fillStyle = coast ? 'rgba(130,240,255,0.95)' : 'rgba(78,200,235,0.62)';
-        } else if ((i + j) % 2 === 0) b.fillStyle = 'rgba(60,120,190,0.12)';
-        else continue;
-        b.beginPath();
-        b.arc(cx, cy, r, 0, Math.PI * 2);
-        b.fill();
-      }
+    out.width = w;
+    out.height = w / 2;
+    const b = out.getContext('2d', { willReadFrequently: true })!;
+    b.drawImage(this.mask, 0, 0, w, w / 2);
+    const land = b.getImageData(0, 0, w, w / 2).data;
+    if (this.relief.naturalWidth) b.drawImage(this.relief, 0, 0, w, w / 2);
+    const image = b.getImageData(0, 0, w, w / 2);
+    const d = image.data;
+    for (let i = 0; i < land.length; i += 4) {
+      const a = land[i] / 255;
+      const slope = (d[i] * 0.3 + d[i + 1] * 0.6 + d[i + 2] * 0.1) / 255;
+      const coast = Math.abs(land[i] - land[i + 4] || 0) / 255 + Math.abs(land[i] - land[i + 4 * w] || 0) / 255;
+      const light = a * (0.66 + 0.64 * slope) + 0.29 * Math.min(coast, 1);
+      d[i] = 19 + 59 * light;
+      d[i + 1] = 40 + 64 * light;
+      d[i + 2] = 65 + 52 * light;
+    }
+    b.putImageData(image, 0, 0);
     return out;
   }
-  private yOff: number | null = null;
 
-  private drawWorld(tm: Telemetry | null, mw: number, mh: number, dpr: number) {
-    const c = this.octx;
-    this.wctx = c;
-    const ox = 0, oy = 0;
-    const X = (lon: number) => ox + ((lon + 180) / 360) * mw;
-    const Y = (lat: number) => oy + ((90 - lat) / 180) * mh;
-    c.fillStyle = '#020812';
-    c.fillRect(0, 0, mw, mh);
-    if (this.img.complete && this.img.naturalWidth) {
-      if (!this.base) this.base = this.buildBase(mw, mh, dpr);
-      c.drawImage(this.base, ox, oy, mw, mh);
+  draw(tm: Telemetry | null) {
+    const cv = this.cv,
+      c = this.ctx;
+    const dpr = Math.min(devicePixelRatio, 2);
+    const w = cv.clientWidth,
+      h = cv.clientHeight;
+    if (!w || !h) return;
+    const pw = Math.round(w * dpr),
+      ph = Math.round(h * dpr);
+    if (cv.width !== pw || cv.height !== ph) {
+      cv.width = pw;
+      cv.height = ph;
     }
-    // 经纬网
-    c.strokeStyle = 'rgba(120,200,255,0.12)';
+    const focus = tm?.sat ?? tm?.rocket ?? store.site;
+    const lat = focus?.lat ?? 0,
+      lon = focus?.lon ?? 0;
+    const { span, x, y, scale } = groundProjection(w, h, lat, lon);
+    c.setTransform(pw / w, 0, 0, ph / h, 0, 0);
+    c.fillStyle = '#132841';
+    c.fillRect(0, 0, w, h);
+    if (this.mask.naturalWidth && this.relief.complete) {
+      const res = Math.min(3072, Math.ceil((span * dpr) / 64) * 64);
+      if (!this.base || this.base.width !== res) this.base = this.buildBase(res);
+      const left = x(-180);
+      for (let origin = left > 0 ? left - span : left; origin < w; origin += span) {
+        const l = (Math.round((origin * pw) / w) * w) / pw;
+        c.drawImage(this.base, l, y(90), span, span / 2);
+      }
+    }
+    c.beginPath();
+    for (let i = -180; i < 180; i += 30) {
+      c.moveTo(x(i), 0);
+      c.lineTo(x(i), h);
+    }
+    for (let i = -60; i <= 60; i += 30) {
+      c.moveTo(0, y(i));
+      c.lineTo(w, y(i));
+    }
+    c.strokeStyle = 'rgba(195,219,252,.15)';
     c.lineWidth = 1;
-    for (let lon = -180; lon <= 180; lon += 30) { c.beginPath(); c.moveTo(X(lon), oy); c.lineTo(X(lon), oy + mh); c.stroke(); }
-    for (let lat = -60; lat <= 60; lat += 30) { c.beginPath(); c.moveTo(ox, Y(lat)); c.lineTo(ox + mw, Y(lat)); c.stroke(); }
-    if (!tm) return;
-    // 昼夜：日下点
-    const s = tm.sunEci;
-    const decl = Math.asin(s[2]) * (180 / Math.PI);
-    const ra = Math.atan2(s[1], s[0]);
-    const subLon = wrap(((ra - tm.gmst) * 180) / Math.PI);
-    c.fillStyle = 'rgba(0,4,16,0.5)';
-    c.beginPath();
-    const d = (decl * Math.PI) / 180;
-    const pts: [number, number][] = [];
-    for (let lon = -180; lon <= 180; lon += 2) {
-      const H0 = ((lon - subLon) * Math.PI) / 180;
-      const lat = (Math.atan(-Math.cos(H0) / Math.tan(d || 1e-6)) * 180) / Math.PI;
-      pts.push([lon, lat]);
-    }
-    c.moveTo(X(-180), Y(decl > 0 ? -90 : 90));
-    for (const [lo, la] of pts) c.lineTo(X(lo), Y(la));
-    c.lineTo(X(180), Y(decl > 0 ? -90 : 90));
-    c.closePath();
-    c.fill();
-    c.fillStyle = '#ffd54a';
-    c.shadowColor = '#ffd54a';
-    c.shadowBlur = 12;
-    c.beginPath(); c.arc(X(subLon), Y(decl), 5, 0, Math.PI * 2); c.fill();
-    c.shadowBlur = 0;
-    // 测控站与可见圈
-    const alt = tm.sat ? tm.sat.alt : tm.rocket ? tm.rocket.alt : 0;
-    const lam = alt > 1000 ? Math.acos(6378e3 / (6378e3 + alt) * Math.cos(5 * Math.PI / 180)) - 5 * Math.PI / 180 : 0;
-    for (const st of tm.stations) {
-      c.strokeStyle = st.visible ? 'rgba(95,255,196,0.85)' : 'rgba(95,255,196,0.25)';
-      c.fillStyle = st.visible ? 'rgba(95,255,196,0.12)' : 'rgba(95,255,196,0.03)';
-      if (lam > 0) {
-        c.beginPath();
-        for (let k = 0; k <= 72; k++) {
-          const az = (k / 72) * Math.PI * 2;
-          const la1 = Math.asin(Math.sin(rad(st.lat)) * Math.cos(lam) + Math.cos(rad(st.lat)) * Math.sin(lam) * Math.cos(az));
-          const lo1 = rad(st.lon) + Math.atan2(Math.sin(az) * Math.sin(lam) * Math.cos(rad(st.lat)), Math.cos(lam) - Math.sin(rad(st.lat)) * Math.sin(la1));
-          const x = X(wrap(deg(lo1))), y = Y(deg(la1));
-          if (k === 0) c.moveTo(x, y); else c.lineTo(x, y);
-        }
-        c.fill();
-        c.stroke();
-      }
-      c.fillStyle = st.visible ? '#5fffc4' : 'rgba(95,255,196,0.55)';
-      c.fillRect(X(st.lon) - 3, Y(st.lat) - 3, 6, 6);
-      c.font = '600 10px Bahnschrift, sans-serif';
-      c.fillText(st.name, X(st.lon) + 6, Y(st.lat) + 3);
-    }
-    // 发射场
-    if (store.site) {
-      c.fillStyle = '#ff7a3c';
-      c.beginPath(); c.moveTo(X(store.site.lon), Y(store.site.lat) - 6); c.lineTo(X(store.site.lon) + 5, Y(store.site.lat) + 4); c.lineTo(X(store.site.lon) - 5, Y(store.site.lat) + 4); c.fill();
-    }
-    // 预测轨迹
-    this.poly(store.groundFuture.map((p) => [p[0], p[1]]), X, Y, 'rgba(78,242,255,0.75)', [6, 5], 1.4);
-    // 历史轨迹
-    this.poly(store.track, X, Y, '#ffb15a', [], 2);
-    // 落区
-    for (const im of store.impacts) {
-      c.strokeStyle = '#ff5e78';
-      c.lineWidth = 1.5;
-      const x = X(im.lon), y = Y(im.lat);
-      c.beginPath(); c.moveTo(x - 4, y - 4); c.lineTo(x + 4, y + 4); c.moveTo(x + 4, y - 4); c.lineTo(x - 4, y + 4); c.stroke();
-    }
-    // 当前位置
-    const cur = tm.sat ? [tm.sat.lat, tm.sat.lon] : tm.rocket ? [tm.rocket.lat, tm.rocket.lon] : null;
-    if (cur) {
-      const x = X(cur[1]), y = Y(cur[0]);
-      c.shadowColor = '#4ef2ff';
-      c.shadowBlur = 14;
-      c.fillStyle = '#fff';
-      c.beginPath(); c.arc(x, y, 4.5, 0, Math.PI * 2); c.fill();
-      c.shadowBlur = 0;
-      c.strokeStyle = 'rgba(78,242,255,0.8)';
-      c.beginPath(); c.arc(x, y, 9 + 3 * Math.sin(performance.now() / 250), 0, Math.PI * 2); c.stroke();
-      // 足迹圈
-      if (lam > 0) {
-        c.strokeStyle = 'rgba(78,242,255,0.3)';
-        c.beginPath();
-        const lam0 = Math.acos(6378e3 / (6378e3 + alt));
-        for (let k = 0; k <= 72; k++) {
-          const az = (k / 72) * Math.PI * 2;
-          const la1 = Math.asin(Math.sin(rad(cur[0])) * Math.cos(lam0) + Math.cos(rad(cur[0])) * Math.sin(lam0) * Math.cos(az));
-          const lo1 = rad(cur[1]) + Math.atan2(Math.sin(az) * Math.sin(lam0) * Math.cos(rad(cur[0])), Math.cos(lam0) - Math.sin(rad(cur[0])) * Math.sin(la1));
-          const xx = X(wrap(deg(lo1))), yy = Y(deg(la1));
-          if (k === 0) c.moveTo(xx, yy); else c.lineTo(xx, yy);
-        }
-        c.stroke();
-      }
-    }
-  }
-
-  private poly(pts: [number, number][] | number[][], X: (l: number) => number, Y: (l: number) => number, color: string, dash: number[], w: number) {
-    const c = this.wctx;
-    if (pts.length < 2) return;
-    c.strokeStyle = color;
-    c.lineWidth = w;
-    c.setLineDash(dash);
-    c.beginPath();
-    let prev: number | null = null;
-    for (const p of pts) {
-      const x = X(p[1]), y = Y(p[0]);
-      if (prev === null || Math.abs(p[1] - prev) > 180) c.moveTo(x, y);
-      else c.lineTo(x, y);
-      prev = p[1];
-    }
     c.stroke();
-    c.setLineDash([]);
+    if (!tm) return;
+
+    const sun = tm.sunEci;
+    const decl = Math.asin(sun[2]);
+    const sub = deg(Math.atan2(sun[1], sun[0]) - tm.gmst);
+    const pole = y(decl > 0 ? -90 : 90);
+    c.beginPath();
+    c.moveTo(0, pole);
+    for (let i = 0; i <= w + 2; i += 2) {
+      const a = rad(lon + (i - w / 2) / scale - sub);
+      c.lineTo(i, y(deg(Math.atan(-Math.cos(a) / Math.tan(decl || 1e-7)))));
+    }
+    c.lineTo(w, pole);
+    c.closePath();
+    c.fillStyle = 'rgba(3,11,26,.52)';
+    c.fill();
+    const disc = (u: number, v: number, r: number, tint: string) => {
+      c.beginPath();
+      c.arc(u, v, r, 0, Math.PI * 2);
+      c.fillStyle = tint;
+      c.fill();
+    };
+    disc(x(sub), y(deg(decl)), 5, '#ffd885');
+
+    // 当前中央经线的对面为图幅边界，跨缝段在两侧各画一小段，禁止贯穿整张地图。
+    const line = (pts: readonly number[][], color: string, weight: number, dashed = false) => {
+      if (pts.length < 2) return;
+      c.strokeStyle = color;
+      c.lineWidth = weight;
+      if (dashed) c.setLineDash([6, 5]);
+      c.beginPath();
+      let ax = x(pts[0][1]),
+        ay = y(pts[0][0]);
+      c.moveTo(ax, ay);
+      for (let i = 1; i < pts.length; i++) {
+        const bx = x(pts[i][1]),
+          by = y(pts[i][0]);
+        if (Math.abs(ax - bx) > span / 2) {
+          const delta = ax > bx ? span : -span;
+          c.lineTo(bx + delta, by);
+          c.moveTo(ax - delta, ay);
+        }
+        c.lineTo(bx, by);
+        ax = bx;
+        ay = by;
+      }
+      c.stroke();
+      c.setLineDash([]);
+    };
+    const alt = tm.sat?.alt ?? tm.rocket?.alt ?? 0;
+    if (alt > 1000) {
+      const ratio = 6378e3 / (6378e3 + alt);
+      const range = Math.acos(ratio * Math.cos(rad(5))) - rad(5);
+      for (const st of tm.stations) {
+        line(footprint(st.lat, st.lon, range), st.visible ? '#6bcdb2a8' : '#98c8e344', 1);
+      }
+      line(footprint(lat, lon, Math.acos(ratio)), '#ffcf7266', 1.1);
+    }
+    line(store.groundFuture, pathBlue, 1.75, true);
+    line(store.track, gold, 2.1);
+    for (const im of store.impacts) {
+      const u = x(im.lon),
+        v = y(im.lat);
+      c.strokeStyle = '#ffa294';
+      c.lineWidth = 1.8;
+      c.beginPath();
+      c.moveTo(u - 4, v - 4);
+      c.lineTo(u + 4, v + 4);
+      c.moveTo(u + 4, v - 4);
+      c.lineTo(u - 4, v + 4);
+      c.stroke();
+    }
+    // 标签优先级：当前位置、发射场、已联通测控站、其他站。
+    const compact = w < 600;
+    const px = x(lon),
+      py = y(lat);
+    type Rect = [number, number, number, number];
+    const occupied: Rect[] = [
+      [px - 11, py - 11, px + 11, py + 11],
+      [0, h - 30, compact ? 179 : 194, h],
+    ];
+    const showKey = (store.track.length > 1 || store.groundFuture.length > 1) && w >= 340;
+    if (showKey) occupied.push([w - 149, h - 30, w, h]);
+    c.font = '500 ' + (compact ? 11 : 12) + 'px "Microsoft YaHei UI", sans-serif';
+    c.textBaseline = 'middle';
+    const label = (text: string, u: number, v: number, color: string) => {
+      const width = c.measureText(text).width + 6;
+      for (const [l, t] of [
+        [u + 12, v - 10],
+        [u - width - 12, v - 10],
+        [u - width / 2, v - 32],
+        [u - width / 2, v + 12],
+      ]) {
+        if (l < 2 || l + width > w - 2 || t < 1 || t + 20 > h - 1) continue;
+        if (occupied.some((b) => b[0] < l + width && b[2] > l && b[1] < t + 20 && b[3] > t)) continue;
+        occupied.push([l, t, l + width, t + 20]);
+        c.lineWidth = 3.3;
+        c.lineJoin = 'round';
+        c.strokeStyle = '#0a182bcc';
+        c.strokeText(text, l + 3, t + 10);
+        c.fillStyle = color;
+        c.fillText(text, l + 3, t + 10);
+        return;
+      }
+    };
+    if (store.site) {
+      const u = x(store.site.lon),
+        v = y(store.site.lat);
+      if (Math.hypot(px - u, py - v) > 13) {
+        c.fillStyle = '#ffbf76';
+        c.beginPath();
+        c.moveTo(u, v - 5);
+        c.lineTo(u + 5, v + 4);
+        c.lineTo(u - 5, v + 4);
+        c.fill();
+      }
+      label(store.site.name, u, v, '#fff3d5');
+    }
+    for (const st of [...tm.stations].sort((a, b) => Number(b.visible) - Number(a.visible))) {
+      const u = x(st.lon),
+        v = y(st.lat);
+      if (u < 0 || u > w || v < 0 || v > h || Math.hypot(px - u, py - v) < 10) continue;
+      c.fillStyle = st.visible ? stationGreen : '#b0c9da';
+      c.fillRect(u - 2.5, v - 2.5, 5, 5);
+      label(st.name, u, v, st.visible ? stationGreen : '#d6e6f1');
+    }
+    disc(px, py, 8, '#0b172c');
+    disc(px, py, 6.7, gold);
+    disc(px, py, 4, '#ffffff');
+    const coords = coord(lat, 'S', 'N') + '  ' + coord(lon, 'W', 'E');
+    cv.setAttribute('aria-label', '地面航迹，当前位置 ' + coords);
+    c.font = '12px Consolas,monospace';
+    const tw = c.measureText(coords).width;
+    c.fillStyle = '#0d192aee';
+    c.fillRect(8, h - 29, tw + 16, 22);
+    c.fillStyle = '#e1ecf7';
+    c.fillText(coords, 16, h - 18);
+    if (showKey) {
+      const key = (text: string, u: number, tint: string, dashed: boolean) => {
+        c.fillStyle = '#0d192aee';
+        c.fillRect(u, h - 29, 68, 22);
+        c.strokeStyle = tint;
+        c.lineWidth = 2;
+        c.setLineDash(dashed ? [4, 3] : []);
+        c.beginPath();
+        c.moveTo(u + 8, h - 18);
+        c.lineTo(u + 29, h - 18);
+        c.stroke();
+        c.setLineDash([]);
+        c.fillStyle = '#e1ecf7';
+        c.fillText(text, u + 35, h - 18);
+      };
+      if (store.track.length > 1) key('已飞', w - (store.groundFuture.length > 1 ? 144 : 76), gold, false);
+      if (store.groundFuture.length > 1) key('预测', w - 76, pathBlue, true);
+    }
   }
 }
-const rad = (d: number) => (d * Math.PI) / 180;
-const deg = (r: number) => (r * 180) / Math.PI;
-const wrap = (l: number) => ((((l + 180) % 360) + 360) % 360) - 180;
