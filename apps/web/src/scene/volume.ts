@@ -3,7 +3,7 @@
  * 两个密度场分别在发射台 ENU 和当前发动机坐标下求值，独立于相机朝向和实时帧率。
  */
 import * as T from 'three';
-import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
+import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import type { RocketSnap } from '@rocket-up/core';
 import type { RocketModel } from './rocket';
 import type { LaunchSite } from './pad';
@@ -23,7 +23,8 @@ void main() {
   gl_Position=vec4(position.xy,0.,1.);
 }`;
 
-const fragmentShader = /* glsl */ `
+/** 两个通道共用的密度场、视线重建与积分函数。 */
+const mediumShader = /* glsl */ `
 precision highp sampler3D;
 varying vec2 vUv;
 varying vec3 eyeRay;
@@ -33,6 +34,7 @@ uniform mat3 padFrame, rocketFrame;
 uniform vec3 padEye, rocketEye, padSun, rocketSun;
 uniform float met, maxDepth, radius, day, power, solid, lift, density;
 uniform float ignition,groundFade,opening;
+uniform vec2 fullSize,marchSize;
 uniform vec3 envelope;
 uniform float condensation,shoulder,bodyRadius,projection,clean;
 uniform bool ground, flight;
@@ -85,8 +87,10 @@ vec4 wake(vec3 rd,float limit) {
     vec3 uv=vec3(p.xz/max(1.,w)*.42,flow);
     vec2 large=cells(uv);
     float n=large.r+.33*large.g;
-    float edge=noise3(uv*2.58+vec3(.067*met,-.093*met,.11))-.5;
     float dist=length(p.xz)/w;
+    // 边缘噪声不超过 ±0.5，该上界仍在烟柱之外时不必继续采样。
+    if(dist-n*1.25>1.49){t+=ds;continue;}
+    float edge=noise3(uv*2.58+vec3(.067*met,-.093*met,.11))-.5;
     float rho=1.-smoothstep(.47,1.18,dist-n*1.25-edge*.62);
     rho*=smoothstep(b*3.69+6.,b*9.82+10.,y+w*(n+edge)*2.1)*(1.-smoothstep(960.,1350.,y))*density;
     if(rho>.008) {
@@ -148,91 +152,198 @@ vec4 vaporCone(vec3 rd,float limit) {
   return sum;
 }
 
-void main() {
-  vec3 ray=normalize(eyeRay);
-  vec3 localRay=rocketFrame*ray;
-  float z=texture2D(depthMap,vUv).x;
-  float limit=(exp2(z*maxDepth)-1.)*1000.*length(eyeRay);
-  vec2 uv=vUv;
-  if(power>.015)uv+=heatHaze(localRay,limit);
-  vec4 screen=texture2D(frame,uv);
-  vec3 color=screen.rgb;
+float sceneDistance(ivec2 pixel){
+  float z=texelFetch(depthMap,clamp(pixel,ivec2(0),ivec2(fullSize)-1),0).x;
+  return exp2(z*maxDepth)-1.;
+}
+// 低分辨率像素只对应一个确定的全分辨率深度样本，步进与重建读取同一个值。
+ivec2 anchor(vec2 cell){return ivec2((cell+.5)*fullSize/marchSize+.01);}
+
+// 透明羽流不写网格深度。按视线最靠近排气轴的位置将汽团分为前、后两层，
+// 保留前方遮挡，也避免远侧的烟盖住喷口或沿台面深度边缘切出三角形。
+float jetPlane(vec3 localRay,float limit){
+  return clamp(-dot(rocketEye.xz,localRay.xz)/max(.0001,dot(localRay.xz,localRay.xz)),0.,limit);
+}
+
+void march(vec3 ray,vec3 localRay,float limit,out vec4 front,out vec4 back){
+  front=back=vec4(0.);
   if(ground){
-    // 透明羽流不写网格深度。按视线最靠近排气轴的位置将汽团分为前、后两层，
-    // 保留前方遮挡，也避免远侧的烟盖住喷口或沿台面深度边缘切出三角形。
-    float jetDepth=clamp(-dot(rocketEye.xz,localRay.xz)/max(.0001,dot(localRay.xz,localRay.xz)),0.,limit);
-    vec3 hit=rocketEye+localRay*jetDepth;
-    // 只有实际穿过喷流的光线才读透射率，排除植被边缘的 MSAA 覆盖率。
-    float jetMask=step(.001,power)*(1.-smoothstep(1.26,1.69,length(hit.xz)/max(.1,radius-.133*min(0.,hit.y))));
-    jetMask*=1.-smoothstep(0.,radius*.43,hit.y);
-    vec4 fog=padCloud(padFrame*ray,limit,jetDepth,mix(1.,clamp(screen.a,0.,1.),jetMask))*groundFade;
-    color=color*(1.-fog.a)+fog.rgb;
+    padCloud(padFrame*ray,limit,jetPlane(localRay,limit),front,back);
+    front*=groundFade;
+    back*=groundFade;
   }
   if(flight){
     vec4 fog=wake(localRay,limit);
-    color=color*(1.-fog.a)+fog.rgb;
+    front=front*(1.-fog.a)+fog;
+    back*=1.-fog.a;
   }
   if(condensation>.001){
     vec4 fog=vaporCone(localRay,limit);
-    color=color*(1.-fog.a)+fog.rgb;
+    front=front*(1.-fog.a)+fog;
+    back*=1.-fog.a;
   }
-  gl_FragColor=vec4(color,1.);
+}
+`;
+
+const marchShader = /* glsl */ `
+layout(location=0) out highp vec4 nearLayer;
+layout(location=1) out highp vec4 farLayer;
+${mediumShader}
+void main() {
+  vec3 ray=normalize(eyeRay);
+  float limit=sceneDistance(anchor(floor(gl_FragCoord.xy)))*1000.*length(eyeRay);
+  march(ray,rocketFrame*ray,limit,nearLayer,farLayer);
 }`;
 
-export class LaunchCloudPass extends Pass {
+const composeShader = /* glsl */ `
+layout(location=0) out highp vec4 result;
+${mediumShader}
+uniform sampler2D nearFog,farFog;
+uniform float reach;
+
+void main() {
+  vec3 ray=normalize(eyeRay);
+  vec3 localRay=rocketFrame*ray;
+  float slant=1000.*length(eyeRay);
+  float limit=sceneDistance(ivec2(gl_FragCoord.xy))*slant;
+  vec2 uv=vUv;
+  if(power>.015)uv+=heatHaze(localRay,limit);
+  vec4 screen=texture2D(frame,uv);
+
+  // 双边重建。烟云范围以外的深度差没有意义，先截断到积分区间的远端。
+  vec2 st=gl_FragCoord.xy*marchSize/fullSize-.5;
+  vec2 origin=floor(st),f=st-origin;
+  float own=min(limit,reach);
+  vec4 front=vec4(0.),back=vec4(0.);
+  vec4 plainFront=vec4(0.),plainBack=vec4(0.);
+  float trust=0.,densest=0.;
+  for(int k=0;k<4;k++){
+    vec2 o=vec2(k&1,k>>1);
+    vec2 cell=clamp(origin+o,vec2(0.),marchSize-1.);
+    vec4 a=texelFetch(nearFog,ivec2(cell),0),b=texelFetch(farFog,ivec2(cell),0);
+    float there=min(sceneDistance(anchor(cell))*slant,reach);
+    vec2 pair=mix(1.-f,f,o);
+    float w=pair.x*pair.y;
+    plainFront+=a*w;
+    plainBack+=b*w;
+    densest=max(densest,a.a+b.a);
+    w*=1.-smoothstep(.035,.14,abs(there-own)/max(1.,min(there,own)));
+    front+=a*w;
+    back+=b*w;
+    trust+=w;
+  }
+  if(densest<.004){
+    front=plainFront;
+    back=plainBack;
+  }else if(trust>.06){
+    front/=trust;
+    back/=trust;
+  }else{
+    // 塔架细杆、缆线等在低分辨率中没有同深度样本，只对这些像素补做原分辨率积分。
+    march(ray,localRay,limit,front,back);
+  }
+
+  float transmission=1.;
+  if(ground){
+    vec3 hit=rocketEye+localRay*jetPlane(localRay,limit);
+    // 只有实际穿过喷流的光线才读透射率，排除植被边缘的 MSAA 覆盖率。
+    float jetMask=step(.001,power)*(1.-smoothstep(1.26,1.69,length(hit.xz)/max(.1,radius-.133*min(0.,hit.y))));
+    jetMask*=1.-smoothstep(0.,radius*.43,hit.y);
+    transmission=mix(1.,clamp(screen.a,0.,1.),jetMask);
+  }
+  vec4 fog=front+transmission*back;
+  result=vec4(screen.rgb*(1.-fog.a)+fog.rgb,1.);
+}`;
+
+/**
+ * 烟云、积云步进相对绘图缓冲的线性比例。按屏幕上的视角尺寸保持约 0.6 个 CSS 像素一个样本，
+ * 高密度屏不会为肉眼分辨不出的体积细节重复积分，普通屏也不会明显变糊。
+ */
+export function marchScale(pixelRatio: number) {
+  return T.MathUtils.clamp(0.6 / pixelRatio, 1 / 3, 2 / 3);
+}
+
+export class LaunchCloudPass {
+  enabled = false;
   private field = new SteamField();
   private plume = new T.Data3DTexture(this.field.data, ...GRID);
 
   constructor() {
-    super();
     this.plume.format = T.RedFormat;
     this.plume.minFilter = this.plume.magFilter = T.LinearFilter;
     this.plume.unpackAlignment = 1;
     this.plume.needsUpdate = true;
   }
 
-  private material = new T.ShaderMaterial({
-    vertexShader,
-    fragmentShader,
-    depthTest: false,
-    depthWrite: false,
-    uniforms: {
-      frame: { value: null },
-      opening: { value: 1 },
-      depthMap: { value: null },
-      billows: { value: flowTexture() },
-      plume: { value: this.plume },
-      bounds: { value: new T.Vector3() },
-      invProjection: { value: new T.Matrix4() },
-      padFrame: { value: new T.Matrix3() },
-      rocketFrame: { value: new T.Matrix3() },
-      padEye: { value: new T.Vector3() },
-      rocketEye: { value: new T.Vector3() },
-      padSun: { value: new T.Vector3() },
-      rocketSun: { value: new T.Vector3() },
-      power: { value: 0 },
-      met: { value: 0 },
-      day: { value: 1 },
-      maxDepth: { value: 0 },
-      lift: { value: 0 },
-      ignition: { value: 0 },
-      radius: { value: 0 },
-      solid: { value: 0 },
-      density: { value: 0 },
-      envelope: { value: new T.Vector3() },
-      condensation: { value: 0 },
-      shoulder: { value: 0 },
-      bodyRadius: { value: 0 },
-      projection: { value: 0 },
-      clean: { value: 0 },
-      ground: { value: false },
-      groundFade: { value: 0 },
-      flight: { value: false },
-    },
+  // 近、远两层分别记录喷流平面之前和之后的辐亮度与不透明度。
+  private layers = new T.WebGLRenderTarget(1, 1, {
+    count: 2,
+    type: T.HalfFloatType,
+    minFilter: T.NearestFilter,
+    magFilter: T.NearestFilter,
+    depthBuffer: false,
   });
-  private quad = new FullScreenQuad(this.material);
+  private uniforms = {
+    frame: { value: null as T.Texture | null },
+    nearFog: { value: this.layers.textures[0] },
+    farFog: { value: this.layers.textures[1] },
+    fullSize: { value: new T.Vector2(1, 1) },
+    marchSize: { value: new T.Vector2(1, 1) },
+    reach: { value: 0 },
+    opening: { value: 1 },
+    depthMap: { value: null as T.Texture | null },
+    billows: { value: flowTexture() },
+    plume: { value: this.plume },
+    bounds: { value: new T.Vector3() },
+    invProjection: { value: new T.Matrix4() },
+    padFrame: { value: new T.Matrix3() },
+    rocketFrame: { value: new T.Matrix3() },
+    padEye: { value: new T.Vector3() },
+    rocketEye: { value: new T.Vector3() },
+    padSun: { value: new T.Vector3() },
+    rocketSun: { value: new T.Vector3() },
+    power: { value: 0 },
+    met: { value: 0 },
+    day: { value: 1 },
+    maxDepth: { value: 0 },
+    lift: { value: 0 },
+    ignition: { value: 0 },
+    radius: { value: 0 },
+    solid: { value: 0 },
+    density: { value: 0 },
+    envelope: { value: new T.Vector3() },
+    condensation: { value: 0 },
+    shoulder: { value: 0 },
+    bodyRadius: { value: 0 },
+    projection: { value: 0 },
+    clean: { value: 0 },
+    ground: { value: false },
+    groundFade: { value: 0 },
+    flight: { value: false },
+  };
+  private stage(fragmentShader: string) {
+    return new T.ShaderMaterial({
+      glslVersion: T.GLSL3,
+      vertexShader,
+      fragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: this.uniforms,
+    });
+  }
+  private marcher = new FullScreenQuad(this.stage(marchShader));
+  private composer = new FullScreenQuad(this.stage(composeShader));
+  private world = new T.Matrix4();
+  private turn = new T.Quaternion();
+
   get texture(): T.Data3DTexture {
-    return this.material.uniforms.billows.value;
+    return this.uniforms.billows.value;
+  }
+
+  setSize(width: number, height: number, scale: number) {
+    const full = this.uniforms.fullSize.value.set(Math.max(1, width), Math.max(1, height));
+    const low = this.uniforms.marchSize.value.copy(full).multiplyScalar(scale).ceil();
+    this.layers.setSize(low.x, low.y);
   }
 
   update(
@@ -246,7 +357,7 @@ export class LaunchCloudPass extends Pass {
   ) {
     this.enabled = false;
     if (!R || t < -3 || camera.position.distanceTo(rocket.root.position) > 4) return;
-    const u = this.material.uniforms;
+    const u = this.uniforms;
     const s = rocket.geom.stages[R.stage];
     const bo = rocket.geom.boosters;
     const ignition = rocket.geom.stages[0].solid ? 0 : -3;
@@ -289,26 +400,36 @@ export class LaunchCloudPass extends Pass {
     u.invProjection.value.copy(camera.projectionMatrixInverse);
     const basis = (frame: T.Object3D, eye: T.Vector3, dir: T.Vector3, toLocal: T.Matrix3) => {
       frame.worldToLocal(eye.copy(camera.position));
-      const q = frame.getWorldQuaternion(new T.Quaternion()).invert();
+      const q = frame.getWorldQuaternion(this.turn).invert();
       dir.copy(sun).applyQuaternion(q);
-      toLocal.setFromMatrix4(new T.Matrix4().makeRotationFromQuaternion(q.multiply(camera.quaternion)));
+      toLocal.setFromMatrix4(this.world.makeRotationFromQuaternion(q.multiply(camera.quaternion)));
     };
     basis(site.enu, u.padEye.value, u.padSun.value, u.padFrame.value);
     basis(rocket.inner, u.rocketEye.value, u.rocketSun.value, u.rocketFrame.value);
     u.day.value = T.MathUtils.smoothstep(u.padSun.value.y, -0.16, 0.21);
+    u.reach.value = Math.max(
+      u.ground.value ? u.padEye.value.length() + u.bounds.value.length() + 60 : 0,
+      u.flight.value ? u.rocketEye.value.length() + Math.min(1350, lift + 8) * 1.05 : 0,
+      u.condensation.value > 0.001 ? u.rocketEye.value.length() + u.shoulder.value + u.bodyRadius.value * 9 : 0,
+    );
   }
 
   render(renderer: T.WebGLRenderer, write: T.WebGLRenderTarget, read: T.WebGLRenderTarget) {
-    this.material.uniforms.frame.value = read.texture;
-    this.material.uniforms.depthMap.value = read.depthTexture;
+    this.uniforms.frame.value = read.texture;
+    this.uniforms.depthMap.value = read.depthTexture;
+    renderer.setRenderTarget(this.layers);
+    this.marcher.render(renderer);
     renderer.setRenderTarget(write);
-    this.quad.render(renderer);
+    this.composer.render(renderer);
   }
 
   dispose() {
     this.plume.dispose();
+    this.layers.dispose();
     // billows 也用于地球和发动机，由全局纹理缓存持有。
-    this.material.dispose();
-    this.quad.dispose();
+    for (const quad of [this.marcher, this.composer]) {
+      (quad.material as T.Material).dispose();
+      quad.dispose();
+    }
   }
 }

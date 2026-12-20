@@ -16,6 +16,8 @@ uniform sampler2D dayMap, nightMap, cloudMap, noiseMap;
 uniform vec3 sunDir, observer, up, east;
 uniform float observerC, altitude, gmst, time, logDepthBufFC;
 uniform bool digital;
+uniform sampler2D cloudBuffer;
+uniform vec2 screenTexel;
 varying vec3 ray;
 const float R = 6378.137;
 const float invFlat = 1.003364089821;
@@ -186,10 +188,37 @@ void main(){
     gl_FragDepth=1.;
   }
   if(weather&&!digital&&altitude<45.){
-    vec2 span=layerSegment(mu,altitude,distanceToSurface);
-    if(span.y>span.x){
-      vec4 cover=cloudLayer(d,mu,sunHeight,span);
-      gl_FragColor=gl_FragColor*(1.-cover.a)+cover;
-    }
+    vec4 cover=texture2D(cloudBuffer,gl_FragCoord.xy*screenTexel);
+    gl_FragColor=gl_FragColor*(1.-cover.a)+cover;
   }
+}`;
+
+/** 与地球使用相同的视线。全屏四边形自带正交相机，因此单独传入场景相机的矩阵。 */
+export const cumulusVertex = /* glsl */ `
+uniform mat4 invProjection;
+uniform mat3 cameraTurn;
+varying vec3 ray;
+void main(){
+  ray=cameraTurn*(invProjection*vec4(position.xy,0.,1.)).xyz;
+  gl_Position=vec4(position.xy,0.,1.);
+}`;
+
+/** 积云边缘本身是柔和的，且遮挡只取决于解析椭球，可以脱离场景深度在低分辨率中积分。 */
+export const cumulusFragment = /* glsl */ `
+uniform vec3 sunDir,observer,up;
+uniform float observerC,altitude,gmst,time;
+varying vec3 ray;
+const float R = 6378.137;
+const vec3 ellipsoid = vec3(1.,1.003364089821,1.);
+${WEATHER_GLSL}
+void main(){
+  vec3 d=normalize(ray);
+  vec3 dr=d*ellipsoid;
+  float b=dot(dr,observer);
+  float delta=b*b-dot(dr,dr)*observerC;
+  float mu=dot(d,up);
+  float surfaceDistance=1.e7;
+  if(b<0. && delta>=0. && observerC>0.)surfaceDistance=observerC/(-b+sqrt(delta));
+  vec2 span=layerSegment(mu,altitude,surfaceDistance);
+  gl_FragColor=span.y>span.x?cloudLayer(d,mu,dot(up,sunDir),span):vec4(0.);
 }`;

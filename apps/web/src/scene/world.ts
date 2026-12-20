@@ -1,9 +1,6 @@
 /** 以观察对象为浮动原点。三维模型用米建模，渲染场景统一以 km 为单位。 */
 import * as THREE from 'three';
-import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { CameraOutput } from './cameraOutput';
+import { FramePipeline } from './pipeline';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Telemetry, Vec3, DebrisSnap } from '@rocket-up/core';
 import { eciToEcef, norm } from '@rocket-up/core';
@@ -16,9 +13,10 @@ import { FlightCamera } from './camera';
 import { eciToScene, bodyQuat, eciDir, KM } from './util';
 import { disposeModels } from './hardware';
 import { ease } from './kinematics';
-import { LaunchCloudPass } from './volume';
+import { LaunchCloudPass, marchScale } from './volume';
 import { FlightTrail } from './history';
 import { ExhaustTrail } from './wake';
+import { releaseGas } from './release';
 
 export type { CamMode } from './camera';
 export interface ViewOptions {
@@ -40,8 +38,7 @@ const ecefScene = (v: Vec3) => new THREE.Vector3(v[0] * KM, v[2] * KM, -v[1] * K
 export class World extends FlightCamera {
   renderer: THREE.WebGLRenderer;
   scene = new THREE.Scene();
-  composer: EffectComposer;
-  bloom: UnrealBloomPass;
+  private pipeline: FramePipeline;
   earth: EarthSystem;
   rocket = new RocketModel();
   sat: SatelliteModel | null = null;
@@ -68,12 +65,16 @@ export class World extends FlightCamera {
   private exhaustTrail = new ExhaustTrail(this.clouds.texture);
   private engineLight = new THREE.PointLight(0xff8b36, 0, 0.022, 1.35);
   private labelsEl = document.getElementById('labels')!;
+  private pixels = new THREE.Vector2();
   private lastCrop = new THREE.Vector4(-1, -1, -1, -1);
   private labelDivs = new Map<string, HTMLDivElement>();
   private previousTime: number | null = null;
   private satDetached = false;
   private assemblyKey = '';
   private idle = 0;
+  private cold = true;
+  /** 分离排气只存在约一秒。保留一份隐藏实例，其着色器不会在每次分离后被释放重编译。 */
+  private gasKeeper: THREE.Mesh | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     super(canvas);
@@ -87,17 +88,8 @@ export class World extends FlightCamera {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    const target = new THREE.WebGLRenderTarget(1, 1, {
-      type: THREE.HalfFloatType,
-      depthTexture: new THREE.DepthTexture(1, 1),
-      samples: Math.min(this.renderer.capabilities.maxSamples, devicePixelRatio > 1.4 ? 2 : 4),
-    });
-    this.composer = new EffectComposer(this.renderer, target);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.composer.addPass(this.clouds);
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.34, 0.43, 1.2);
-    this.composer.addPass(this.bloom);
-    this.composer.addPass(new CameraOutput());
+    const samples = Math.min(this.renderer.capabilities.maxSamples, devicePixelRatio > 1.4 ? 2 : 4);
+    this.pipeline = new FramePipeline(this.renderer, samples, this.clouds);
     this.earth = new EarthSystem(this.scene, this.renderer, this.clouds.texture);
     const pm = new THREE.PMREMGenerator(this.renderer);
     const studio = new RoomEnvironment();
@@ -124,11 +116,13 @@ export class World extends FlightCamera {
     if (!changed && this.lastCrop.equals(bounds)) return;
     if (changed) {
       this.renderer.setPixelRatio(ratio);
-      this.composer.setPixelRatio(ratio);
     }
-    if (bounds.z !== this.lastCrop.z || bounds.w !== this.lastCrop.w) {
+    if (changed || bounds.z !== this.lastCrop.z || bounds.w !== this.lastCrop.w) {
       this.renderer.setSize(bounds.z, bounds.w, false);
-      this.composer.setSize(bounds.z, bounds.w);
+      const pixels = this.renderer.getDrawingBufferSize(this.pixels);
+      const scale = marchScale(ratio);
+      this.pipeline.setSize(pixels.x, pixels.y, scale);
+      this.earth.setSize(pixels.x, pixels.y, scale);
     }
     for (const el of [this.renderer.domElement, this.labelsEl]) {
       el.style.left = bounds.x + 'px';
@@ -181,6 +175,13 @@ export class World extends FlightCamera {
       );
       this.scene.add(this.site.frame);
       this.assemblyKey = geometryKey;
+      if (!this.gasKeeper) {
+        this.gasKeeper = releaseGas(g, 'fairing', 0, 0)!;
+        this.gasKeeper.visible = false;
+        this.gasKeeper.scale.setScalar(KM);
+        this.scene.add(this.gasKeeper);
+      }
+      this.cold = true;
     }
     this.sat.setDeploy(0, 0);
     this.sat.setThrust(false, null, 0);
@@ -336,16 +337,24 @@ export class World extends FlightCamera {
     );
     this.clouds.update(this.camera, this.site, rk, R, padTime, sunDir, store.site!.alt);
     this.clouds.enabled &&= this.opts.clouds;
-    this.bloom.enabled = this.opts.bloom;
-    this.bloom.threshold = 1.64;
+    const bloom = this.pipeline.bloom;
+    bloom.enabled = this.opts.bloom;
+    bloom.threshold = 1.64;
     const flare = R?.engineOn && this.mode !== 'orbit' && this.mode !== 'sat' ? R.throttle * (1 - ease(camAlt, 15, 67)) : 0;
     const amber = flare * (R && rk.geom.stages[R.stage].fuel === 'hydrolox' && !R.boostersBurning ? 0 : 1);
-    for (const tint of this.bloom.bloomTintColors) tint.set(1, 1 - 0.39 * amber, 1 - 0.81 * amber);
-    this.bloom.strength = (this.mode === 'engine' ? 0.164 : 0.267) - 0.04 * ease(camAlt, 13, 85);
+    for (const tint of bloom.bloomTintColors) tint.set(1, 1 - 0.39 * amber, 1 - 0.81 * amber);
+    bloom.strength = (this.mode === 'engine' ? 0.164 : 0.267) - 0.04 * ease(camAlt, 13, 85);
     this.renderer.toneMappingExposure =
       THREE.MathUtils.lerp(0.86, 0.98, ease(camAlt, 7, 48)) * (1 - flare * (this.mode === 'engine' ? 0.241 : 0.115));
     // 数据面板占满取景框时仍同步轨迹与姿态，省去完全被遮挡的 GPU 绘制。
-    if (!document.body.classList.contains('big-dock')) this.composer.render();
+    if (!document.body.classList.contains('big-dock')) {
+      if (this.cold) {
+        this.cold = false;
+        this.pipeline.warm(this.scene, this.camera);
+      }
+      this.earth.renderClouds(this.camera);
+      this.pipeline.render(this.scene, this.camera);
+    }
     this.updateLabels(tm, center);
   }
 

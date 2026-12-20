@@ -4,6 +4,7 @@
  */
 import { ease } from './kinematics';
 import { rand } from './util';
+import { Workspace } from '../wasm';
 
 export const GRID = [160, 60, 80] as const;
 export const TRENCH = 18.5; // 端墙距发射轴的距离，见 gantry.ts
@@ -24,7 +25,9 @@ const [NX, NY, NZ] = GRID;
 const TAU = 2 * Math.PI;
 
 export class SteamField {
-  readonly data = new Uint8Array(NX * NY * NZ);
+  readonly data: Uint8Array<ArrayBuffer>;
+  private readonly simd: Workspace | null;
+  private readonly at: number = 0;
   private key = '';
   private sx = 0;
   private sy = 0;
@@ -33,6 +36,16 @@ export class SteamField {
   halfWidth = 0;
   height = 0;
   halfDepth = 0;
+
+  /** simd 为 false 时使用标量实现，供不支持 WASM SIMD 的浏览器和等价性测试使用。 */
+  constructor(simd = true) {
+    this.simd = simd ? Workspace.open() : null;
+    const size = NX * NY * NZ;
+    if (this.simd) {
+      this.at = this.simd.reserve(size);
+      this.data = this.simd.bytes(this.at, size);
+    } else this.data = new Uint8Array(size);
+  }
 
   private ellipsoid(x: number, y: number, z: number, rx: number, ry: number, rz: number, weight = 1) {
     if (weight < 0.05 || ry < 0.025) return;
@@ -52,6 +65,10 @@ export class SteamField {
       ax = gain / (a * a),
       ay = gain / (b * b),
       az = gain / (c * c);
+    if (this.simd) {
+      this.simd.run.splat(this.at, NX, NY, cx, cy, cz, gain, ax, ay, az, x0, x1, y0, y1, z0, z1);
+      return;
+    }
     const out = this.data;
     for (let k = z0; k <= z1; k++) {
       const row = gain - az * (k - cz) * (k - cz);

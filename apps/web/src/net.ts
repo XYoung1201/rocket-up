@@ -69,7 +69,7 @@ export class Store {
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = (import.meta.env.VITE_WS_URL as string | undefined) ?? `${proto}://${location.host}/ws`;
+    const url = (import.meta.env.VITE_WS_URL as string | undefined) ?? `${proto}://${location.host}${import.meta.env.BASE_URL}ws`;
     const ws = new WebSocket(url);
     this.ws = ws;
     ws.onopen = () => {

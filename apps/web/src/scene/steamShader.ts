@@ -21,8 +21,7 @@ float shape(vec3 q){
 
 // 大涡由随时间变化的体素场给出。云团表面的细涡在随流坐标中倒推，
 // 避免细节随包围盒整体拉伸，或在两个排气口镜像重复。
-float steam(vec3 q, Flow f) {
-  float field=shape(q);
+float steam(vec3 q, Flow f, float field) {
   if (field<.042) return 0.;
   float side=q.x<0.?-1.:1.;
   float x=abs(q.x);
@@ -35,16 +34,23 @@ float steam(vec3 q, Flow f) {
   vec3 st=v/lengthScale+vec3(.34*side,.51,-.234*side);
   // 两层 cellular 噪声雕出大团之间的沟壑，更细的 FBM 只打碎外缘。
   vec2 large=cells(st*.736+vec3(.04*side,-.053*f.age,.08));
+  // 各层噪声都在 ±0.5 内。余下两层取到极值也不能改变结果时提前结束，输出与完整求值相同。
+  float known=field+dot(large,vec2(.382,.884));
+  if(known<-.401)return 0.;
   vec3 warp=vec3(large.g,-large.r,large.r-large.g)*.112;
   vec3 adv=st*1.87+warp+vec3(.043*side*f.age,-.11*f.age,.026*f.age);
   vec2 mid=cells(adv);
+  known+=dot(mid,vec2(.178,.521));
+  if(known<-.051)return 0.;
+  if(known>.937)return .923+mid.r*.42+large.r*.35;
   vec2 fine=cells(adv*3.31+vec3(-.26,-f.age*.085,.021*f.age));
-  float edge=field+dot(large,vec2(.382,.884))+dot(mid,vec2(.178,.521))
-    +dot(fine,vec2(.085,.245));
+  float edge=known+dot(fine,vec2(.085,.245));
   float core=smoothstep(.432,.625,edge);
   float filaments=smoothstep(.254,.632,edge+fine.r*.28);
   return (.87+mid.r*.42+large.r*.35)*core+.053*filaments;
 }
+
+float steam(vec3 q, Flow f) {return steam(q,f,shape(q));}
 
 // 导流板处的连续高温气流先穿过槽内的水，再从两端向外喷出。
 // 温度比可见凝结物先到达槽口，火箭爬升后高温区迅速后退。
@@ -92,7 +98,10 @@ float sprayCloud(vec3 p,Flow f){
   return curtain*f.spray*(.245+.12*f.push+.21*pulse)*max(.05,1.+1.12*eddy);
 }
 
-vec4 padCloud(vec3 rd, float limit,float jetDepth,float transmission) {
+// 喷流之后的烟层单独累积。透射率 T 留到全分辨率合成时再乘：front + T * back
+// 与逐像素积分结果一致，低分辨率步进不会糊掉喷流边缘。
+void padCloud(vec3 rd, float limit,float jetDepth,out vec4 front,out vec4 back) {
+  front=back=vec4(0.);
   float age=max(0.,met-ignition);
   float release=smoothstep(0.,.39,met);
   float gain=smoothstep(.16,.76,age)*(1.-smoothstep(9.,41.,met));
@@ -107,11 +116,11 @@ vec4 padCloud(vec3 rd, float limit,float jetDepth,float transmission) {
   f.swirl=log(1.+age*.61)+.58*log(1.+max(0.,met)*.88);
   vec3 base=vec3(0.,grade,0.)+f.wind;
   vec2 hit=clipBox(padEye-base,rd,vec3(-bounds.x,0.,-bounds.z),bounds,limit);
-  if(hit.y<=hit.x) return vec4(0.);
-  vec4 sum=vec4(0.);
+  if(hit.y<=hit.x) return;
   // 步距与云表面厚度匹配。空域快速穿过，接近云团时自动加密积分。
   float fast=max(.075,(hit.y-hit.x)/63.);
-  float fine=min(fast,.057+f.size*.0043);
+  // 步距取可见细涡尺度的一半左右，起点抖动由低分辨率重建的四个邻域样本平均。
+  float fine=min(fast,.114+f.size*.0086);
   float t=hit.x+(.5+.32*(jitter()-.5))*fine;
   float fire=power*pulse*(.48+.97*release)*(1.-smoothstep(39.,241.,lift));
   vec3 source=vec3(0.,max(-2.,lift-18.),0.);
@@ -123,10 +132,6 @@ vec4 padCloud(vec3 rd, float limit,float jetDepth,float transmission) {
   float visibility=1.;
   for(int i=0;i<156;i++) {
     if(t>=hit.y || visibility<.006) break;
-    if(t>jetDepth){
-      visibility*=transmission;
-      jetDepth=hit.y;
-    }
     vec3 p=padEye+t*rd;
     vec3 q=p-base;
     float field=shape(q);
@@ -139,28 +144,29 @@ vec4 padCloud(vec3 rd, float limit,float jetDepth,float transmission) {
     }
     float ds=mix(fast,fine,shell);
     ds=max(ds,(hit.y-t)/float(156-i)*smoothstep(75.,138.,float(i)));
-    float rho=steam(q,f)*gain+mist;
+    float rho=steam(q,f,field)*gain+mist;
     vec2 jet=trench(p,f);
     if(rho+jet.x>.002) {
       float top=smoothstep(-7.,f.size*.71,p.y);
+      // 发动机暖光只照亮靠内的云壁，近端的反射与高空尾焰分开衰减。
+      vec3 span=p-source;
+      float d2=dot(span,span);
       float s1=steam(q+padSun*small,f)*gain;
       float s2=steam(q+padSun*big,f)*gain;
       float s3=shape(q+padSun*(2.62*big))*gain;
       float bulk=shape(q+padSun*(1.71*small))*gain;
+      float occlusion=smoothstep(.29,.97,shape(q+vec3(0.,1.66*big,0.)));
+      vec3 inward=span*min(.75,big*inversesqrt(max(.01,d2)));
+      float block=steam(q-inward,f)*gain;
+      float veil=smoothstep(.34,.73,shape(q-inward));
       float near=field*gain;
       float deep=smoothstep(.23,.82,s3);
       float incident=exp(-s1*2.83-s2*2.13-deep*2.16-smoothstep(.227,.689,bulk)*2.31);
       float slope=clamp(.48+(rho-s1)*.33+(near-bulk)*2.63,.16,1.12);
       float direct=incident*slope;
-      float occlusion=smoothstep(.29,.97,shape(q+vec3(0.,1.66*big,0.)));
       vec3 c=sky*(.585+.51*top-.265*occlusion);
       c+=sun*((.68+.36*top)*direct*scatter+.113*sqrt(incident));
-      // 发动机暖光只照亮靠内的云壁，近端的反射与高空尾焰分开衰减。
-      vec3 span=p-source;
-      float d2=dot(span,span);
-      vec3 inward=span*min(.75,big*inversesqrt(max(.01,d2)));
-      float block=steam(q-inward,f)*gain;
-      float transmittance=.119+.881*exp(-2.57*block-1.47*smoothstep(.34,.73,shape(q-inward)));
+      float transmittance=.119+.881*exp(-2.57*block-1.47*veil);
       float face=clamp(.78+(rho-block)*.63,.23,1.27);
       float bounce=fire*transmittance*face/(1.+d2*.00265);
       vec3 toTrench=vec3(abs(p.x)-13.,p.y+4.,p.z);
@@ -179,11 +185,12 @@ vec4 padCloud(vec3 rd, float limit,float jetDepth,float transmission) {
       c=mix(c,j,jet.x/max(.001,jet.x+rho));
       float tau=(rho*1.21+jet.x*.76)*ds;
       float alpha=1.-exp(-tau);
-      sum+=vec4(c,1.)*visibility*alpha;
+      vec4 layer=vec4(c,1.)*visibility*alpha;
+      if(t>jetDepth)back+=layer;
+      else front+=layer;
       visibility*=1.-alpha;
     }
     t+=ds;
   }
-  return sum;
 }
 `;

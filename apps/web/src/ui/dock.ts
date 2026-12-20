@@ -116,7 +116,7 @@ export class Instruments {
       this.refreshSelect();
     });
     store.on('config', () => {
-      $<HTMLAnchorElement>('csv').href = '/api/sessions/' + store.sessionId + '/telemetry.csv';
+      $<HTMLAnchorElement>('csv').href = import.meta.env.BASE_URL + 'api/sessions/' + store.sessionId + '/telemetry.csv';
     });
     store.on('tm', () => {
       const tm = store.tm!;

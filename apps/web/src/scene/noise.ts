@@ -1,5 +1,6 @@
 import * as T from 'three';
 import { rand } from './util';
+import { Workspace } from '../wasm';
 
 /** 周期性值噪声。各通道分别为山地、云、湍流和细颗粒，所有特效共享一份 mip 链。 */
 export function turbulence(size = 512) {
@@ -50,18 +51,57 @@ export function flowTexture() {
   return (sharedVolume ??= volumeNoise());
 }
 
-function volumeNoise() {
-  const N = 96,
-    random = rand(0x6f313);
+const N = 96;
+const octaves = [
+  [4, 0.46],
+  [8, 0.26],
+  [16, 0.155],
+  [32, 0.09],
+  [48, 0.035],
+];
+const cellular = [
+  [6, 147],
+  [12, 74],
+  [24, 34],
+];
+
+/** R 为多尺度值噪声，G 为多尺度 Worley 距离场，交错存储。 */
+export function volumeData(simd = true): Uint8Array<ArrayBuffer> {
+  const ws = simd ? Workspace.open() : null;
+  return ws ? volumeSimd(ws) : volumeScalar();
+}
+
+function volumeSimd(ws: Workspace) {
+  const random = rand(0x6f313),
+    cells = N ** 3;
+  const table = ws.reserve(48 ** 3 * 4),
+    line = ws.reserve(49 * 4),
+    grid = ws.reserve(cells * 4),
+    packed = ws.reserve(cells * 2);
+  const values = ws.floats(table, 48 ** 3);
+  for (const [count, weight] of octaves) {
+    for (let i = 0; i < count ** 3; i++) values[i] = random();
+    ws.run.lattice(table, count, grid, N, weight, line);
+  }
+  ws.run.packValue(grid, packed, cells);
+  for (const [count, amplitude] of cellular) {
+    const span = N / count;
+    let i = 0;
+    for (let z = 0; z < count; z++)
+      for (let y = 0; y < count; y++)
+        for (let x = 0; x < count; x++) for (const c of [x, y, z]) values[i++] = (c + 0.06 + 0.88 * random()) * span;
+    ws.run.worley(table, count ** 3, grid, N, span);
+    ws.run.packWorley(grid, packed, cells, amplitude, span);
+  }
+  // 复制到独立缓冲，避免纹理长期持有整块计算内存。
+  return ws.bytes(packed, cells * 2).slice();
+}
+
+function volumeScalar() {
+  const random = rand(0x6f313);
   const grid = new Float32Array(N * N * N);
   const lerp = (x: number, y: number, s: number) => x + (y - x) * s;
-  for (const [count, weight] of [
-    [4, 0.46],
-    [8, 0.26],
-    [16, 0.155],
-    [32, 0.09],
-    [48, 0.035],
-  ]) {
+  for (const [count, weight] of octaves) {
     const v = Float32Array.from({ length: count ** 3 }, () => random());
     const coords = Array.from({ length: N }, (_, i) => {
       const k = (count * i) / N,
@@ -89,11 +129,7 @@ function volumeNoise() {
   // 重复采样时边界连续。与 R 通道的平滑平流场分开，避免整片烟同时伸缩。
   const packed = new Uint8Array(N * N * N * 2);
   for (let k = 0; k < grid.length; k++) packed[k * 2] = grid[k] * 255;
-  for (const [count, amplitude] of [
-    [6, 147],
-    [12, 74],
-    [24, 34],
-  ]) {
+  for (const [count, amplitude] of cellular) {
     const span = N / count;
     grid.fill(span * span);
     for (let z = 0; z < count; z++)
@@ -117,7 +153,11 @@ function volumeNoise() {
         }
     for (let k = 0; k < grid.length; k++) packed[k * 2 + 1] += Math.floor(amplitude * (1 - Math.sqrt(grid[k]) / span));
   }
-  const tex = new T.Data3DTexture(packed, N, N, N);
+  return packed;
+}
+
+function volumeNoise() {
+  const tex = new T.Data3DTexture(volumeData(), N, N, N);
   tex.format = T.RGFormat;
   tex.minFilter = T.LinearMipmapLinearFilter;
   tex.magFilter = T.LinearFilter;

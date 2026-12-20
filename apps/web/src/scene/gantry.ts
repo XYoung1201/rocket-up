@@ -168,7 +168,7 @@ export function tower(m: PadPalette, H: number, g: VehicleGeometry) {
   const badge = Math.min(H * 0.114, 3.84);
   const panelY = 0.605 * H;
   hw.add(new T.PlaneGeometry(signHeight / 4, signHeight), towerInsignia(), [-2.31, panelY, w + 0.41]);
-  const decal = new T.TextureLoader().load('/logo.png');
+  const decal = new T.TextureLoader().load(import.meta.env.BASE_URL + 'logo.png');
   decal.colorSpace = T.SRGBColorSpace;
   decal.anisotropy = 8;
   const sign = finish(0xffffff, 0.63, 0.045, { map: decal, emissiveMap: decal, emissive: 0xffffff, emissiveIntensity: 0.28 });

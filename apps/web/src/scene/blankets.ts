@@ -2,14 +2,27 @@
 import * as T from 'three';
 import { canvasTex, rand } from './util';
 import { finish } from './hardware';
+import { Workspace } from '../wasm';
 
-/** 多尺度折线高度场求法线，金属膜上的高光随太阳与观察方向变化。 */
-export function insulation() {
-  const N = 512;
-  const seed = rand(1962);
+const N = 512;
+const folds = [5, 11, 23, 47, 89];
+
+/** 隔热膜折痕的高度场。seed 在返回后继续用于薄膜颗粒，两种实现消耗相同个数的随机数。 */
+export function creaseHeights(seed: () => number, simd = true): Float32Array {
+  const ws = simd ? Workspace.open() : null;
+  if (ws) {
+    const size = 2 * 89 * 89;
+    const table = ws.reserve(size * 8),
+      out = ws.reserve(N * N * 4);
+    const sites = ws.doubles(table, size);
+    for (const count of folds) {
+      for (let i = 0; i < 2 * count * count; i++) sites[i] = seed();
+      ws.run.creases(table, count, out, N);
+    }
+    return ws.floats(out, N * N).slice();
+  }
   const heights = new Float32Array(N * N);
-  const normals = new Uint8Array(N * N * 4);
-  for (const count of [5, 11, 23, 47, 89]) {
+  for (const count of folds) {
     const sites = Array.from({ length: count * count }, () => [seed(), seed()]);
     for (let j = 0; j < N; j++) {
       const y = (j * count) / N;
@@ -32,6 +45,14 @@ export function insulation() {
       }
     }
   }
+  return heights;
+}
+
+/** 多尺度折线高度场求法线，金属膜上的高光随太阳与观察方向变化。 */
+export function insulation() {
+  const seed = rand(1962);
+  const heights = creaseHeights(seed);
+  const normals = new Uint8Array(N * N * 4);
   for (let j = 0; j < N; j++)
     for (let i = 0; i < N; i++) {
       const k = j * N + i;

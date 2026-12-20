@@ -17,6 +17,8 @@ uniform vec2 coast;
 varying vec3 vLocal,vEye;
 uniform vec3 up,sunDir,observer;
 uniform bool digital;
+uniform sampler2D cloudBuffer;
+uniform vec2 screenTexel;
 uniform float altitude,time,gmst;
 const float R=6378.137;
 ${WEATHER_GLSL}
@@ -65,12 +67,10 @@ void main(){
   vec3 air=mix(vec3(.004,.008,.02),vec3(.462,.693,.894),day);
   float fog=1.-exp(-horizon*mix(.000259,.000069,smoothstep(.1,4.,altitude)));
   vec3 col=mix(ground,air,fog);
-  if(weather&&!digital&&altitude>1.71){
-    vec2 span=layerSegment(mu,altitude,horizon*.001);
-    if(span.y>span.x){
-      vec4 cover=cloudLayer(d,mu,sunHeight,span);
-      col=col*(1.-cover.a)+cover.rgb;
-    }
+  // 云底高于全部地形，从云上俯视时与地球视线的积分区间相同，直接复用低分辨率云层。
+  if(weather&&!digital&&altitude>1.71&&altitude<45.){
+    vec4 cover=texture2D(cloudBuffer,gl_FragCoord.xy*screenTexel);
+    col=col*(1.-cover.a)+cover.rgb;
   }
   gl_FragColor=vec4(col,fade*(1.-smoothstep(8500.,19600.,range)));
 }`;
@@ -131,6 +131,8 @@ export function landscape(site: string, sky: Record<string, T.IUniform>) {
       time: sky.time,
       gmst: sky.gmst,
       digital: sky.digital,
+      cloudBuffer: sky.cloudBuffer,
+      screenTexel: sky.screenTexel,
     },
     vertexShader: `
       #include <common>

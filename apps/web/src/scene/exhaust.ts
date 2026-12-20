@@ -62,17 +62,21 @@ void main(){
     vec3 uv=vec3(q*.154,axial*.38-time*speed*.755)+vec3(seed,.617*seed,-seed);
     vec2 gas=textureLod(vortices,uv,0.).rg-.5;
     vec2 eddy=textureLod(vortices,uv*2.81+vec3(gas.yx*.235,time*speed+.61),0.).rg-.5;
+    float shock=(1.-vacuum)*(1.-.864*solid)*(1.-smoothstep(.076,.46,t));
+    float w=.956+.716*t*spread;
+    vec2 warp=(gas+eddy.gr*.64)*bore*(.024+.69*shear+.46*t);
+    float radial=length(p.xz+warp);
+    // 细颗粒只会把剪切层推到有限宽度。超出该宽度的样本没有辐射，省去两次纹理读取。
+    float widest=min(1.53,1.+.12*shock+.49*flash*grow+shear*(.58*(gas.r+.52*gas.g+.66*eddy.g+.41)+.87*fringe));
+    if(radial>(1.42+.18*shear)*w*max(.44,widest))continue;
     vec3 grain=textureLod(noiseMap,vec2(dot(q,vec2(.647,-.38))+seed,axial*1.13-time*speed*2.27)+gas.gr*.276+eddy*.075,0.).rgb-.5;
     vec2 fine=textureLod(noiseMap,vec2(dot(q,vec2(.84,.93))+seed,y*.087-time*speed*3.14)+grain.gb*.29,0.).gb-.5;
     float turb=gas.r+.52*gas.g+.66*eddy.g+.82*grain.r;
     float shred=grain.g+.53*grain.b+fine.r*.68+fine.g*.45;
-    float shock=(1.-vacuum)*(1.-.864*solid)*(1.-smoothstep(.076,.46,t));
     float phase=log(1.+y*.041)*34./(1.+vacuum*1.43)+turb*.81;
     float wave=sin(phase);
-    float w=.956+.716*t*spread;
     float width=w*clamp(1.+.12*wave*shock+.49*flash*grow+shear*(.58*turb+.65*shred*fringe),.44,1.53);
-    vec2 warp=(gas+eddy.gr*.64)*bore*(.024+.69*shear+.46*t);
-    float r=length(p.xz+warp)/width;
+    float r=radial/width;
     if(r>1.67)continue;
     float edge=1.-smoothstep(.67-.25*shear,1.018+.106*shear,r);
     float diamond=max(0.,cos(phase+1.07+r*2.8));

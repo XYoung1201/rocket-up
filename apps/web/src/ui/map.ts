@@ -15,8 +15,8 @@ export class GroundMap {
   private base?: HTMLCanvasElement;
   constructor(private cv: HTMLCanvasElement) {
     this.ctx = cv.getContext('2d')!;
-    this.mask.src = '/textures/land_mask.webp';
-    this.relief.src = '/textures/earth_daymap.webp';
+    this.mask.src = import.meta.env.BASE_URL + 'textures/land_mask.webp';
+    this.relief.src = import.meta.env.BASE_URL + 'textures/earth_daymap.webp';
   }
 
   private buildBase(w: number) {

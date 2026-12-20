@@ -7,7 +7,7 @@ const red = '#cf2537';
 const blue = '#0963b8';
 type Part = 'core' | 'upper' | 'booster' | 'fairing';
 const patch = new Image();
-patch.src = '/logo.png';
+patch.src = import.meta.env.BASE_URL + 'logo.png';
 
 /** 在实际展开尺寸（m）上排版，柱体与整流罩均按轴向高度取 v，避免文字随长径比变形。 */
 export function paint(part: Part, radius: number, length: number, id: string, stage = 0, foam = false) {

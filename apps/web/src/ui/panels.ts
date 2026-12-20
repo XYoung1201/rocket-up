@@ -880,7 +880,7 @@ function viewPanel(world: World): Panel {
       ),
       group('轨迹', t('orbit', '预测轨道'), t('trail', '历史轨迹'), t('debris', '分离体与残骸')),
       group('辅助标记', t('labels', '屏幕标签'), t('vectors', '方向矢量'), t('axes', '本体坐标轴'), t('target', '目标姿态轮廓')),
-      note('地球纹理由 <a href="/textures/CREDITS.txt" target="_blank" rel="noopener">Solar System Scope · CC BY 4.0</a> 提供'),
+      note('地球纹理由 <a href="' + import.meta.env.BASE_URL + 'textures/CREDITS.txt" target="_blank" rel="noopener">Solar System Scope · CC BY 4.0</a> 提供'),
     );
   const keys = () =>
     h(

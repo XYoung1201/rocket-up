@@ -1,7 +1,8 @@
 /** 大气、星空、日月和地面光照。地表与天空写入同一对数深度，支持贴地到全轨道的连续缩放。 */
 import * as T from 'three';
 import { rand, KM } from './util';
-import { planetVertex, planetFragment } from './atmosphere';
+import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
+import { planetVertex, planetFragment, cumulusVertex, cumulusFragment } from './atmosphere';
 import { noiseMap } from './noise';
 
 export const R = 6378.137;
@@ -89,6 +90,9 @@ export class EarthSystem {
   private sunColor = new T.Color(0xfff7ec);
   private dawnColor = new T.Color(0xffb378);
   private up = new T.Vector3();
+  private cumulus = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType, depthBuffer: false });
+  private cumulusQuad: FullScreenQuad;
+  private view = { invProjection: { value: new T.Matrix4() }, cameraTurn: { value: new T.Matrix3() } };
 
   constructor(
     private scene: T.Scene,
@@ -112,7 +116,18 @@ export class EarthSystem {
       altitude: { value: 0 },
       gmst: { value: 0 },
       time: { value: 0 },
+      cloudBuffer: { value: this.cumulus.texture },
+      screenTexel: { value: new T.Vector2(1, 1) },
     });
+    this.cumulusQuad = new FullScreenQuad(
+      new T.ShaderMaterial({
+        uniforms: { ...uniforms, ...this.view },
+        vertexShader: cumulusVertex,
+        fragmentShader: cumulusFragment,
+        depthTest: false,
+        depthWrite: false,
+      }),
+    );
     const mat = new T.ShaderMaterial({
       uniforms,
       vertexShader: planetVertex,
@@ -139,12 +154,17 @@ export class EarthSystem {
   }
 
   private async textures() {
-    const loader = new T.TextureLoader();
+    // ImageBitmap 在后台线程解码，大幅地表贴图不再阻塞首帧。翻转同样在解码时完成。
+    const loader = new T.ImageBitmapLoader();
+    loader.setOptions({ imageOrientation: 'flipY', premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     const load = async (file: string, srgb: boolean) => {
-      const t = await loader.loadAsync('/textures/' + file + '.webp');
+      const t = new T.Texture(await loader.loadAsync(import.meta.env.BASE_URL + 'textures/' + file + '.webp'));
+      t.flipY = false;
+      t.needsUpdate = true;
       if (srgb) t.colorSpace = T.SRGBColorSpace;
       t.anisotropy = Math.min(this.renderer.capabilities.getMaxAnisotropy(), 4);
       t.wrapS = T.RepeatWrapping;
+      this.renderer.initTexture(t);
       return t;
     };
     // 缺少非关键贴图仍可启动，保留数字地球作为降级模式。
@@ -164,6 +184,22 @@ export class EarthSystem {
       this.moon.material.map = maps[4].value;
       this.moon.material.needsUpdate = true;
     }
+  }
+
+  setSize(width: number, height: number, scale: number) {
+    this.earthUniforms.screenTexel.value.set(1 / width, 1 / height);
+    this.cumulus.setSize(Math.ceil(width * scale), Math.ceil(height * scale));
+  }
+
+  /** 在主场景之前积分低空积云，地球着色器随后只读取一次结果。 */
+  renderClouds(camera: T.PerspectiveCamera) {
+    const u = this.earthUniforms;
+    if (!u.weather.value || u.digital.value || u.altitude.value >= 45) return;
+    this.view.invProjection.value.copy(camera.projectionMatrixInverse);
+    this.view.cameraTurn.value.setFromMatrix4(camera.matrixWorld);
+    this.renderer.setRenderTarget(this.cumulus);
+    this.cumulusQuad.render(this.renderer);
+    this.renderer.setRenderTarget(null);
   }
 
   update(
