@@ -231,6 +231,50 @@ h2 {
 #stage {
   min-height: 0;
   min-width: 0;
+  position: relative;
+}
+/* 手动驾驶操作提示 */
+#pilotBar {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 7px 14px;
+  border: 1px solid rgba(243, 186, 57, 0.6);
+  border-radius: 6px;
+  background: rgba(10, 20, 33, 0.82);
+  color: #dfe8f3;
+  font-size: 13px;
+  white-space: nowrap;
+}
+#pilotBar[hidden] {
+  display: none;
+}
+#pilotBar b {
+  color: var(--gold);
+  font-weight: 600;
+}
+#pilotBar kbd {
+  margin-right: 5px;
+  padding: 1px 5px;
+  border: 1px solid #47607c;
+  border-radius: 3px;
+  font: 600 11px/1.3 'Barlow Semi Condensed', sans-serif;
+  color: #fff;
+}
+#pilotBar .state {
+  color: #9fd8ff;
+}
+@media (max-width: 759px) {
+  #pilotBar {
+    font-size: 11px;
+    gap: 8px;
+    max-width: calc(100% - 16px);
+    overflow-x: auto;
+  }
 }
 #topbar,
 #dock {
@@ -599,6 +643,11 @@ h1 em {
 #notice {
   font-size: 13px;
   color: var(--red);
+}
+#notice.calm {
+  color: #9fd8ff;
+}
+#notice {
   overflow-wrap: anywhere;
   max-height: 108px;
   overflow: auto;
@@ -692,9 +741,16 @@ dialog form {
   width: 14px;
   height: 14px;
 }
-#reset {
+#reset,
+#btnStep,
+#btnPilot {
   flex: none;
   width: 52px;
+}
+#btnPilot.on {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: #12202f;
 }
 #actions.counting #btnPlay {
   padding-inline: 7px;
@@ -2349,4 +2405,16 @@ dialog h2 {
     height: 33px;
     min-height: 33px;
   }
+}
+
+/* 存档与分享按钮行 */
+.button-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.button-row .btn {
+  min-width: 0;
+  padding-inline: 6px;
+  white-space: nowrap;
 }

@@ -75,7 +75,11 @@ export type Command =
   | { cmd: 'cancelManeuver'; id: number }
   | { cmd: 'env'; env: Partial<EnvOptions> }
   | { cmd: 'disturb'; torque: Vec3; duration: number }
-  | { cmd: 'deploy' };
+  | { cmd: 'deploy' }
+  /** 手动驾驶：input 为 [俯仰, 偏航, 滚转] 杆量 −1…1；engine 切换当前发动机开关机。 */
+  | { cmd: 'pilot'; on?: boolean; input?: Vec3; throttle?: number; engine?: boolean }
+  /** 跳过发射，直接把卫星注入指定轨道（km、°）。 */
+  | { cmd: 'inject'; hp: number; ha: number; inc: number; raan?: number; argp?: number; nu?: number };
 
 export interface DebrisSnap {
   id: number;
@@ -189,8 +193,15 @@ export interface StationSnap {
   visible: boolean;
 }
 
+export interface PilotSnap {
+  on: boolean;
+  input: Vec3;
+  throttle: number;
+}
+
 export interface Telemetry {
   t: number;
+  pilot: PilotSnap;
   utcMs: number;
   phase: Phase;
   gmst: number;

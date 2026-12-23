@@ -4,3 +4,6 @@ dist/
 .DS_Store
 .vite/
 coverage/
+
+# 背景音乐可能受版权保护，只在本机或自己的部署中使用
+apps/web/public/music/

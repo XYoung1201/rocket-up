@@ -28,6 +28,7 @@ export class Overview {
   private rowSig = '';
   private limit = 0;
   private alert = '';
+  private calm = false;
   private serial = 0;
   private skip = $<HTMLButtonElement>('skip');
   private readings = Array.from({ length: 4 }, () => {
@@ -90,8 +91,11 @@ export class Overview {
     });
   }
 
-  notify(msg: string) {
+  /** calm 为 true 时以普通提示色显示（操作反馈），否则按告警显示。 */
+  notify(msg: string, calm = false) {
     this.alert = msg;
+    this.calm = calm;
+    if (store.tm) this.update(store.tm);
     const id = ++this.serial;
     window.setTimeout(() => {
       if (id === this.serial) this.alert = '';
@@ -106,6 +110,11 @@ export class Overview {
   togglePlay() {
     if (!store.connected || !store.tm || ['PRELAUNCH', 'FAILED'].includes(store.tm.phase)) return;
     store.control(store.running ? 'pause' : 'resume');
+  }
+  /** 单步推进 1 秒并保持暂停。 */
+  stepOnce() {
+    if (!store.connected || !store.tm || ['PRELAUNCH', 'FAILED'].includes(store.tm.phase)) return;
+    store.control('step', 1);
   }
   step(dir: number) {
     const at = speeds.findIndex((v) => v >= +(this.warp.value || 1));
@@ -215,6 +224,7 @@ export class Overview {
       ? '连接中断，正在尝试恢复。'
       : this.alert || (invalid ? store.plan!.message : broken || tm.result.status === 'partial' ? tm.result.text : '');
     notice.hidden = !info;
+    notice.classList.toggle('calm', !!this.alert && info === this.alert && this.calm);
     text(notice, info);
     this.launch.hidden = !ready && !count;
     this.launch.disabled = !store.connected || (ready && (!possible || waiting));
@@ -225,6 +235,7 @@ export class Overview {
     this.play.hidden = ready || broken;
     this.play.disabled = !store.connected;
     action(this.play, stopped ? '继续' : '暂停', stopped ? 'play' : 'pause', stopped ? '继续仿真（空格）' : '暂停仿真（空格）');
+    $('btnStep').hidden = !stopped;
     this.reset.hidden = ready || count;
     this.reset.disabled = !store.connected;
     $('actions').classList.toggle('counting', count);

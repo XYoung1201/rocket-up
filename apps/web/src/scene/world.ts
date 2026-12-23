@@ -201,6 +201,9 @@ export class World extends FlightCamera {
     this.resetCamera();
   }
 
+  /** 下一帧绘制完成后回调一次，用于截图。 */
+  capture: ((canvas: HTMLCanvasElement) => void) | null = null;
+
   frame(dtReal: number) {
     const it = store.interp(performance.now());
     if (!it || !this.site || !this.sat) return;
@@ -347,13 +350,19 @@ export class World extends FlightCamera {
     this.renderer.toneMappingExposure =
       THREE.MathUtils.lerp(0.86, 0.98, ease(camAlt, 7, 48)) * (1 - flare * (this.mode === 'engine' ? 0.241 : 0.115));
     // 数据面板占满取景框时仍同步轨迹与姿态，省去完全被遮挡的 GPU 绘制。
-    if (!document.body.classList.contains('big-dock')) {
+    if (!document.body.classList.contains('big-dock') || this.capture) {
       if (this.cold) {
         this.cold = false;
         this.pipeline.warm(this.scene, this.camera);
       }
       this.earth.renderClouds(this.camera);
       this.pipeline.render(this.scene, this.camera);
+    }
+    if (this.capture) {
+      // WebGL 画布未保留绘制缓冲，必须在本帧绘制完成的同一任务内读取。
+      const fn = this.capture;
+      this.capture = null;
+      fn(this.renderer.domElement);
     }
     this.updateLabels(tm, center);
   }

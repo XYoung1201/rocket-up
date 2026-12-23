@@ -67,25 +67,62 @@ export class Store {
     this.listeners.get(evt)?.forEach((f) => f());
   }
 
+  /** server：Node 后端经 WebSocket；local：浏览器内置引擎（Worker）。 */
+  engine: 'server' | 'local' = 'server';
+  /** 分享链接或本地存档带来的初始配置，连接建立后应用一次。 */
+  pending: Record<string, unknown> | null = null;
+  private worker: Worker | null = null;
+  private everOpen = false;
+
   connect() {
+    const q = new URLSearchParams(location.search).get('engine');
+    const forced = q ?? (import.meta.env.VITE_ENGINE as string | undefined);
+    if (forced === 'local') return this.startLocal();
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const url = (import.meta.env.VITE_WS_URL as string | undefined) ?? `${proto}://${location.host}${import.meta.env.BASE_URL}ws`;
-    const ws = new WebSocket(url);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      return this.startLocal();
+    }
     this.ws = ws;
     ws.onopen = () => {
+      this.everOpen = true;
       this.connected = true;
       this.emit('link');
     };
     ws.onclose = () => {
       this.connected = false;
+      // 首次就连不上后端（静态托管、仅打开 dist）时改用内置引擎；曾经连上则继续重连。
+      if (!this.everOpen && forced !== 'server') return this.startLocal();
       this.emit('link');
       setTimeout(() => this.connect(), 1500);
     };
     ws.onmessage = (e) => this.onMsg(JSON.parse(e.data));
   }
 
+  private startLocal() {
+    if (this.worker) return;
+    this.ws = null;
+    this.engine = 'local';
+    const w = new Worker(new URL('./engine/sim.worker.ts', import.meta.url), { type: 'module' });
+    this.worker = w;
+    w.onmessage = (e) => this.onMsg(e.data);
+    w.onerror = (e) => {
+      this.lastError = '内置仿真引擎出错：' + (e.message || '未知错误');
+      this.emit('error');
+    };
+    const config = this.pending;
+    this.pending = null;
+    w.postMessage({ type: 'start', config });
+    this.connected = true;
+    this.emit('link');
+  }
+
   send(obj: unknown) {
-    if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
+    if (this.worker) this.worker.postMessage(obj);
+    else if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
   }
   control(action: string, value?: number) {
     this.send({ type: 'control', action, value });
@@ -116,6 +153,12 @@ export class Store {
   private onMsg(m: any) {
     switch (m.type) {
       case 'hello':
+        if (this.pending) {
+          // 后端会话先以默认配置建立，再应用分享 / 存档的配置。
+          const cfg = this.pending;
+          this.pending = null;
+          this.send({ type: 'configure', config: cfg });
+        }
         this.planning = !m.plan;
         this.warp = m.warp ?? 1;
         this.sessionId = m.sessionId;
@@ -151,6 +194,15 @@ export class Store {
         this.warp = m.warp;
         this.emit('clock');
         break;
+      case 'csv': {
+        const url = URL.createObjectURL(new Blob(['\ufeff' + m.text], { type: 'text/csv;charset=utf-8' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `rocket-up-telemetry-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.csv`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        break;
+      }
       case 'error':
         this.lastError = m.message;
         this.emit('error');

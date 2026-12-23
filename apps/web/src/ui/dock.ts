@@ -115,9 +115,7 @@ export class Instruments {
       this.hud = new TelemetryCard();
       this.refreshSelect();
     });
-    store.on('config', () => {
-      $<HTMLAnchorElement>('csv').href = import.meta.env.BASE_URL + 'api/sessions/' + store.sessionId + '/telemetry.csv';
-    });
+    $('csv').addEventListener('click', () => store.send({ type: 'csv' }));
     store.on('tm', () => {
       const tm = store.tm!;
       if (tm.sat && this.separated === null) {

@@ -1,6 +1,8 @@
 /** 工具区与任务概览共用位置。切换工具不遮挡桌面取景框。 */
 import type { AttMode, ControlLaw, EnvOptions, ManeuverRequest, Telemetry, AdcsSettings } from '@rocket-up/core';
-import { defaultAdcsSettings, DEG, RAD, MU_EARTH, R_EARTH, G0, ATT_MODE_NAMES } from '@rocket-up/core';
+import { defaultAdcsSettings, DEG, RAD, MU_EARTH, R_EARTH, G0, ATT_MODE_NAMES, MISSION_PRESETS } from '@rocket-up/core';
+import { deck, PHASE_NAMES, type MusicPhase } from './audio';
+import { saveLocal, hasSaved, clearSaved, copyShareLink } from './tools';
 import { store } from '../net';
 import type { World, ViewOptions } from '../scene/world';
 import { h, group, field, note, seg, chips, markChip, toggle, range, select, num, f, fmtDur } from './dom';
@@ -161,7 +163,46 @@ function missionPanel(): Panel {
       (v) => store.configure({ countdown: v }),
     );
     countdown.querySelector('input')!.disabled = locked;
+    const preset = MISSION_PRESETS.find(
+      (m) => m.launcherId === cfg.launcher.id && m.siteId === cfg.siteId && m.targetId === tgt?.id && m.satelliteIndex === satIdx,
+    );
+    const presets = chips(
+      MISSION_PRESETS.map((m): [string, string, string] => [m.id, m.name, m.desc]),
+      preset?.id ?? null,
+      (id) => {
+        const m = MISSION_PRESETS.find((x) => x.id === id)!;
+        store.configure({ launcherId: m.launcherId, satelliteIndex: m.satelliteIndex, siteId: m.siteId, targetId: m.targetId });
+      },
+    );
+    presets.querySelectorAll('button').forEach((b) => (b.disabled = locked));
+    const status = h('div', { class: 'note', text: hasSaved() ? '本机已有存档，下次打开自动恢复。' : '保存后，下次打开自动恢复这套配置。' });
+    const archive = h(
+      'div',
+      { class: 'button-row' },
+      h('button', {
+        class: 'btn ghost',
+        text: '保存到本机',
+        onclick: () => {
+          saveLocal();
+          status.textContent = '已保存。下次打开自动恢复这套配置。';
+        },
+      }),
+      h('button', {
+        class: 'btn ghost',
+        text: '复制分享链接',
+        onclick: () => void copyShareLink().then((m) => (status.textContent = m)),
+      }),
+      h('button', {
+        class: 'btn ghost',
+        text: '清除存档',
+        onclick: () => {
+          clearSaved();
+          status.textContent = '存档已清除，下次打开使用默认配置。';
+        },
+      }),
+    );
     wrap.append(
+      group('典型任务', presets),
       group('飞行器', field('运载火箭', launcher), field('有效载荷', payload)),
       group(
         '发射计划',
@@ -180,6 +221,8 @@ function missionPanel(): Panel {
           num(cfg.seed, 1, (v) => store.configure({ seed: Math.round(v) }), 0, undefined, locked),
         ),
       ),
+      ...(locked ? [] : [injectEditor()]),
+      group('存档与分享', archive, status),
     );
     if (locked) wrap.prepend(note('任务已启动，复位后可编辑。'));
     return wrap;
@@ -215,6 +258,40 @@ function missionPanel(): Panel {
       store.configure({ target: { ...v, name: `自定义 ${v.perigeeAlt}×${v.apogeeAlt} km` } });
     });
     return h('div', {}, box, locked ? null : apply);
+  }
+
+  /** 跳过上升段，直接把卫星放到任意轨道，专注轨道与姿态练习。 */
+  function injectEditor() {
+    const t = store.config!.target;
+    const v = { hp: t.perigeeAlt, ha: t.apogeeAlt, inc: t.inc, raan: 0 };
+    const box = h('div', { style: 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px' });
+    const labels: [keyof typeof v, string, number, number][] = [
+      ['hp', '近地点 km', 160, 400000],
+      ['ha', '远地点 km', 160, 400000],
+      ['inc', '倾角 °', 0, 180],
+      ['raan', '升交点 °', 0, 360],
+    ];
+    for (const [k, label, lo, hi] of labels) {
+      const input = num(v[k], k === 'inc' || k === 'raan' ? 0.1 : 10, (x) => (v[k] = x), lo, hi);
+      input.setAttribute('aria-label', label);
+      input.step = 'any';
+      input.required = true;
+      box.append(h('div', {}, h('div', { style: 'font-size:11px;color:var(--muted)', text: label }), input));
+    }
+    const go = h('button', { class: 'btn ghost', text: '跳过发射，直接入轨', style: 'margin-top:6px;width:100%' });
+    go.addEventListener('click', () => {
+      for (const i of box.querySelectorAll('input')) if (!i.reportValidity()) return;
+      store.command({ cmd: 'inject', hp: v.hp, ha: v.ha, inc: v.inc, raan: v.raan });
+      document.getElementById('flyClose')?.click();
+    });
+    return h(
+      'details',
+      { class: 'advanced' },
+      h('summary', { text: '直接入轨' }),
+      note('跳过上升段，卫星在 T+0 以所选轨道分离，便于直接练习轨道机动与姿态控制。'),
+      box,
+      go,
+    );
   }
 
   function epochInput(ms: number, locked: boolean) {
@@ -863,7 +940,7 @@ function envPanel(): Panel {
 
 /* ================= 视图 ================= */
 function viewPanel(world: World): Panel {
-  let active: 'visual' | 'env' | 'keys' = 'visual';
+  let active: 'visual' | 'env' | 'sound' | 'keys' = 'visual';
   const env = envPanel();
   const o = world.opts;
   const t = (k: keyof ViewOptions, label: string, sub = '') => toggle(label, sub, o[k], (v) => (o[k] = v));
@@ -882,6 +959,44 @@ function viewPanel(world: World): Panel {
       group('辅助标记', t('labels', '屏幕标签'), t('vectors', '方向矢量'), t('axes', '本体坐标轴'), t('target', '目标姿态轮廓')),
       note('地球纹理由 <a href="' + import.meta.env.BASE_URL + 'textures/CREDITS.txt" target="_blank" rel="noopener">Solar System Scope · CC BY 4.0</a> 提供'),
     );
+  const sound = () => {
+    const p = deck.prefs;
+    const picker = h('input', { type: 'file', accept: 'audio/*', multiple: true, hidden: true });
+    picker.setAttribute('webkitdirectory', '');
+    const status = h('div', { class: 'note' });
+    const showStatus = () => {
+      const counts = (Object.keys(PHASE_NAMES) as MusicPhase[]).map((k) => `${PHASE_NAMES[k]} ${deck.lists[k].length}`).join(' · ');
+      status.textContent = deck.trackCount
+        ? `${deck.source}（${counts}）${deck.nowPlaying ? '，正在播放：' + deck.nowPlaying : ''}`
+        : '尚未载入曲目。';
+    };
+    showStatus();
+    picker.addEventListener('change', () => {
+      const n = picker.files ? deck.useLocalFiles(picker.files) : 0;
+      if (!n) status.textContent = '所选文件夹里没有可播放的音频文件。';
+      else showStatus();
+    });
+    const pick = h('button', { class: 'btn ghost', text: '选择本地音乐文件夹', onclick: () => picker.click() });
+    const next = h('button', { class: 'btn ghost', text: '下一首', onclick: () => (deck.next(), setTimeout(showStatus, 50)) });
+    return h(
+      'div',
+      {},
+      group(
+        '音效',
+        toggle('合成音效', '倒计时提示、发动机轰鸣、分离与入轨提示', p.sfx, (v) => deck.set('sfx', v)),
+        field('音效音量', range(0, 1, 0.05, p.sfxVol, (v) => Math.round(v * 100) + '%', (v) => deck.set('sfxVol', v), true)),
+      ),
+      group(
+        '背景音乐',
+        toggle('按飞行阶段播放', '起飞前、飞行中、入轨后各自循环，切换时淡入淡出', p.music, (v) => deck.set('music', v)),
+        field('音乐音量', range(0, 1, 0.05, p.musicVol, (v) => Math.round(v * 100) + '%', (v) => deck.set('musicVol', v), true)),
+        h('div', { class: 'button-row', style: 'grid-template-columns:2fr 1fr' }, pick, next),
+        picker,
+        status,
+        note('文件夹内建 <b>起飞前</b>、<b>飞行中</b>、<b>入轨后</b> 三个子文件夹即可按阶段播放；没有子文件夹时三个阶段共用。曲目只在本机播放，不会上传。'),
+      ),
+    );
+  };
   const keys = () =>
     h(
       'div',
@@ -893,6 +1008,13 @@ function viewPanel(world: World): Panel {
         ['重置机位', '双击画面'],
         ['启动倒计时', 'L'],
         ['暂停或继续', '空格'],
+        ['暂停时单步 1 秒', 'N'],
+        ['截图导出 PNG', 'P'],
+        ['声音开关 / 下一首', 'M  /  B'],
+        ['手动驾驶开关', 'G'],
+        ['俯仰 / 偏航 / 滚转', 'W S  /  A D  /  Q E'],
+        ['油门减 / 增', 'Z  /  X'],
+        ['发动机开关机', 'C'],
         ['调整速度', ',  /  .'],
         ['发射台、跟随', '1  /  2'],
         ['卫星、轨道', '3  /  4'],
@@ -900,13 +1022,15 @@ function viewPanel(world: World): Panel {
         ['隐藏或恢复界面', 'H'],
         ['切换全屏', 'F'],
         ['返回', 'Esc'],
+        ['打开本页', '?'],
       ].map(([name, key]) => h('div', {}, h('span', { text: name }), h('kbd', { text: key }))),
     );
   return {
     title: '控制台设置',
     render() {
       const content = h('div');
-      const show = () => content.replaceChildren(active === 'visual' ? visual() : active === 'env' ? env.render() : keys());
+      const show = () =>
+        content.replaceChildren(active === 'visual' ? visual() : active === 'env' ? env.render() : active === 'sound' ? sound() : keys());
       show();
       return h(
         'div',
@@ -915,6 +1039,7 @@ function viewPanel(world: World): Panel {
           [
             ['visual', '显示'],
             ['env', '环境'],
+            ['sound', '声音'],
             ['keys', '操作'],
           ],
           active,

@@ -4,7 +4,8 @@
 
 ```
 ┌──────────────────────── apps/web（浏览器）────────────────────────┐
-│ net.ts      WebSocket 客户端、遥测缓冲（40 ms 延迟插值）、历史采样   │
+│ net.ts      WebSocket / 内置引擎客户端、遥测缓冲（40 ms 插值）、采样 │
+│ engine/     sim.worker 在浏览器内运行 Session；plan.worker 做规划    │
 │ scene/      World · FlightCamera（浮动原点 / 机位 / 光照 / 后处理）   │
 │             EarthSystem（地表 / 大气 / 低云 / 日月 / 星空）           │
 │             RocketModel · SatelliteModel · LaunchSite                 │
@@ -15,8 +16,7 @@
 ┌──────────────┴──────────── apps/server ──────▼─────────────────────┐
 │ index.ts    HTTP：/api/health /api/catalog /api/plan               │
 │             /api/sessions/:id/telemetry.csv；静态托管前端构建       │
-│ session.ts  每个连接一个 MissionSim；33 ms 节拍、22 ms CPU 预算、    │
-│             分阶段倍速上限；遥测精简；历史记录                      │
+│ index.ts    每个 WebSocket 连接创建一个 core Session                │
 │ planner.ts  worker_threads 运行上升段规划，不阻塞仿真节拍           │
 └──────────────▲─────────────────────────────────────────────────────┘
                │ import
@@ -26,6 +26,8 @@
 │ vehicle/    运载器构型与推进、闭环制导、卫星质量特性与面元          │
 │ attitude/   参考姿态、控制律、执行机构分配、扰动力矩、MEKF          │
 │ sim/        MissionSim（阶段机 + 耦合积分）、预设、遥测类型          │
+│             Session：33 ms 节拍、22 ms CPU 预算、倍速上限、遥测精简、 │
+│             历史记录；传输层无关（WebSocket 或 Worker postMessage） │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -35,6 +37,10 @@
 - 在轨：平动与转动耦合 RK4，步长随时间加速自适应；点火期间限速 50×。
 - 姿态确定：每步先在时刻 t 做 MEKF 量测更新，再计算控制，最后传播到 t+dt。
 
+## 内置引擎
+
+页面首次连接 `/ws` 失败（纯静态托管）或地址带 `?engine=local` 时，`net.ts` 启动 `engine/sim.worker.ts`，在 Worker 里创建同一个 `Session` 并以 postMessage 收发下列消息，界面代码无需区分两种模式。
+
 ## 消息协议（WebSocket /ws）
 
 客户端 → 服务端
@@ -42,10 +48,11 @@
 | type | 内容 |
 | --- | --- |
 | `configure` | `launcherId` / `satelliteIndex` / `targetId` / `target` / `siteId` / `launchEpochMs` / `env` / `countdown` / `seed`（仅发射前） |
-| `control` | `launch` / `terminal` / `pause` / `resume` / `reset` / `warp`（value） |
-| `command` | `adcs`、`maneuver`、`cancelManeuver`、`env`、`disturb`、`deploy`、`scrub` |
+| `control` | `launch` / `terminal` / `pause` / `resume` / `reset` / `warp`（value） / `step`（暂停时单步 value 秒） |
+| `command` | `adcs`、`maneuver`、`cancelManeuver`、`env`、`disturb`、`deploy`、`scrub`、`pilot`（手动驾驶：on / input / throttle / engine）、`inject`（发射前直接入轨） |
+| `csv` | 请求遥测历史 CSV |
 
-服务端 → 客户端：`hello`、`reset`、`plan`、`planning`、`clock`、`error`、`tm`（遥测 + 新事件）、`paths`（预测轨道与星下点）。
+服务端 → 客户端：`hello`、`reset`、`plan`、`planning`、`clock`、`error`、`tm`（遥测 + 新事件）、`paths`（预测轨道与星下点）、`csv`。
 
 ## 飞行控制台
 

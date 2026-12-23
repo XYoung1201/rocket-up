@@ -19,7 +19,7 @@ import { gravityAccel, sunThirdBody, moonThirdBody } from '../env/gravity';
 import { atmosphere } from '../env/atmosphere';
 import { sunPosition, moonPosition, illumination } from '../env/ephemeris';
 import { magneticFieldEci } from '../env/magnetic';
-import { rvToElements, timeToTrueAnomaly } from '../orbit/elements';
+import { elementsToRv, rvToElements, timeToTrueAnomaly } from '../orbit/elements';
 import { LauncherSpec, buildLauncherSpec, dragCoefficient, LAUNCH_SITES, FUELS } from '../vehicle/launcher';
 import { massProperties, wheelAxes, facets, SatelliteConfig } from '../vehicle/spacecraft';
 import { ClosedLoopGuidance, BurnSegment, launchAzimuth, insertionTarget } from '../vehicle/guidance';
@@ -125,6 +125,8 @@ export class MissionSim {
   private satMass: number;
   private orbitAchievedT = -1;
   private ascentLog: AscentPlan['profile'] = [];
+  /** 手动驾驶状态：上升段控制推力矢量与油门，在轨控制姿态力矩与主发动机。 */
+  pilot = { on: false, input: [0, 0, 0] as Vec3, throttle: 1, dir: null as Vec3 | null, satBurn: false };
 
   constructor(cfg: MissionConfig, opts: { headless?: boolean } = {}) {
     this.cfg = cfg;
@@ -245,7 +247,115 @@ export class MissionSim {
       case 'deploy':
         if (this.sat && this.sat.deploy < 1 && !this.sat.deploying) this.startDeploy();
         break;
+      case 'pilot':
+        this.pilotCommand(c);
+        break;
+      case 'inject':
+        this.injectOrbit(c);
+        break;
     }
+  }
+
+  private pilotCommand(c: Extract<Command, { cmd: 'pilot' }>) {
+    const P = this.pilot;
+    if (this.phase === 'PRELAUNCH' || this.phase === 'COUNTDOWN' || this.phase === 'FAILED') return;
+    if (c.on !== undefined && c.on !== P.on) {
+      P.on = c.on;
+      P.dir = null;
+      P.input = [0, 0, 0];
+      if (!c.on && P.satBurn && this.sat) {
+        P.satBurn = false;
+        this.sat.burning = false;
+      }
+      const where = this.sat ? '在轨：W/S A/D Q/E 施加姿态力矩，C 主发动机开关' : '上升段：W/S 俯仰 · A/D 偏航，Z/X 油门，C 发动机开关';
+      this.log('info', 'system', 'pilot', c.on ? `切换为手动驾驶，自主导航关闭（${where}）` : '自主导航恢复，制导重新接管');
+      if (!c.on && !this.sat && this.rocket.guidance) this.rocket.nextGuidT = this.t;
+    }
+    if (c.input) P.input = c.input.map((x) => clamp(Number(x) || 0, -1, 1)) as Vec3;
+    if (c.throttle !== undefined && Number.isFinite(c.throttle)) P.throttle = clamp(c.throttle, 0, 1);
+    if (c.engine && P.on) this.pilotEngine();
+  }
+
+  private pilotEngine() {
+    const S = this.sat;
+    if (S) {
+      if (S.burning && !this.pilot.satBurn) return; // 计划机动执行中
+      if (!S.burning && S.prop <= 0) return this.log('warn', 'orbit', 'pilot', '卫星推进剂耗尽，无法点火');
+      this.pilot.satBurn = !S.burning;
+      S.burning = this.pilot.satBurn;
+      if (S.burning) S.dvBurn = 0;
+      const el = rvToElements(S.r, S.v);
+      this.log(S.burning ? 'major' : 'info', 'orbit', 'pilot', S.burning ? '手动点火：卫星主发动机沿本体 +X 推进' : `手动关机：累计 Δv ${S.dvBurn.toFixed(2)} m/s，当前轨道 ${fmtOrbit(el)}`);
+      return;
+    }
+    const R = this.rocket;
+    const st = this.spec.stages[R.stage];
+    if (!st || !R.liftoff) return;
+    if (st.solid) return this.log('warn', 'launch', 'pilot', `${st.name}为固体发动机，不能关机或节流`);
+    if (R.engineOn) {
+      R.engineOn = false;
+      R.throttle = 0;
+      const el = rvToElements(R.r, R.v);
+      this.log('major', 'launch', 'pilot', `T+${this.t.toFixed(1)} s ${st.name}手动关机，${fmtOrbit(el)}`);
+      if (R.stage < this.spec.stages.length - 1) this.scheduleOnce(`stagesep${R.stage}`, this.t + 2.0);
+      else if (el.hp > 150e3 && R.payload) this.orbitAchieved();
+    } else if (R.prop[R.stage] > 1 && (R.restartsLeft > 0 || this.t - R.engineStartT < 1)) {
+      R.engineOn = true;
+      R.engineStartT = this.t;
+      R.restartsLeft--;
+      R.burnNo++;
+      if (this.phase === 'COAST' && R.payload) this.phase = 'ASCENT';
+      this.log('major', 'launch', 'pilot', `T+${this.t.toFixed(1)} s ${st.name}手动再点火（剩余 ${Math.max(0, R.restartsLeft)} 次）`);
+    } else this.log('warn', 'launch', 'pilot', R.prop[R.stage] > 1 ? `${st.name}再启动次数已用完` : `${st.name}推进剂耗尽`);
+  }
+
+  /** 直接入轨：跳过上升段，在 T+0 把星箭组合体放到指定轨道并立即分离。 */
+  private injectOrbit(c: Extract<Command, { cmd: 'inject' }>) {
+    if (this.phase !== 'PRELAUNCH') return;
+    const hp = clamp(Math.min(c.hp, c.ha), 160, 400000) * 1000;
+    const ha = clamp(Math.max(c.hp, c.ha), hp / 1000, 400000) * 1000;
+    const a = R_EARTH + (hp + ha) / 2;
+    const e = (ha - hp) / (2 * R_EARTH + hp + ha);
+    const deg = (x: number | undefined, d: number) => (Number.isFinite(x) ? (x as number) : d) * DEG;
+    const { r, v } = elementsToRv(a, e, clamp(c.inc, 0, 180) * DEG, deg(c.raan, 0), deg(c.argp, 0), deg(c.nu, 0));
+    const R = this.rocket;
+    this.t = 0;
+    this.updateEphemeris();
+    R.r = r;
+    R.v = v;
+    R.liftoff = true;
+    R.engineOn = false;
+    R.throttle = 0;
+    R.thrust = 0;
+    R.boosters = false;
+    R.boostersBurning = false;
+    R.fairing = false;
+    R.stage = this.spec.stages.length - 1;
+    R.q = this.rocketAttitude(unit(v));
+    R.w = [0, 0, 0];
+    this.orbitAchievedT = this.t;
+    const el = rvToElements(r, v);
+    this.result = { status: 'success', text: `直接入轨：${fmtOrbit(el)}` };
+    this.log('major', 'orbit', 'inject', `跳过发射，直接注入轨道 ${fmtOrbit(el)}`);
+    this.separatePayload();
+  }
+
+  /** 手动推力矢量：W/S 绕当地水平轴俯仰，A/D 绕当地垂线偏航，3°/s。 */
+  private pilotDirection(dt: number, xNow: Vec3): Vec3 {
+    const P = this.pilot;
+    const R = this.rocket;
+    let d = P.dir ?? xNow;
+    const up = unit(R.r);
+    const rate = 3 * DEG * dt;
+    let hz = cross(d, up);
+    if (norm(hz) < 1e-6) hz = cross(this.downrangeDir(R.r, this.t), up);
+    hz = unit(hz);
+    const rot = (v: Vec3, k: Vec3, a: number) => add(add(scale(v, Math.cos(a)), scale(cross(k, v), Math.sin(a))), scale(k, dot(k, v) * (1 - Math.cos(a))));
+    // 正角绕 hz 使箭头抬向天顶；W（前推）低头。
+    d = rot(d, hz, -P.input[0] * rate);
+    d = rot(d, up, -P.input[1] * rate);
+    P.dir = unit(d);
+    return P.dir;
   }
 
   /** 推进仿真 dtTotal 秒；maxSteps 用于限制单次 CPU 开销 */
@@ -437,6 +547,8 @@ export class MissionSim {
       if (tFull > 0) thr = Math.min(thr, clamp(aMaxT / tFull, st.throttleMin, 1));
       const ramp = clamp((this.t - R.engineStartT) / 2.0, 0.05, 1);
       R.throttle = Math.min(thr, ramp) * (R.guid === 'TERMINAL' ? 1 : 1);
+      // 手动油门仍受最大过载保护，下限为发动机最低节流。
+      if (this.pilot.on) R.throttle = Math.min(R.throttle, Math.max(st.throttleMin, this.pilot.throttle));
     }
     // ---- 姿态（速率 / 角加速度受限的推力矢量跟踪）----
     this.rocketAttitudeStep(dirCmd, dt);
@@ -538,6 +650,7 @@ export class MissionSim {
     const t = this.t;
     const up = unit(R.r);
     const xNow = qRotate(R.q, [1, 0, 0]);
+    if (this.pilot.on && R.liftoff) return this.pilotDirection(dt, xNow);
     switch (R.guid) {
       case 'VERTICAL': {
         if (t > 6 && alt - this.site.alt > 120) {
@@ -911,8 +1024,15 @@ export class MissionSim {
     S.bPrev = bMeas;
 
     // ---- 自主模式序列 ----
-    this.autoSequence(dt);
-    this.maneuverExecutive(dt);
+    if (!this.pilot.on) {
+      this.autoSequence(dt);
+      this.maneuverExecutive(dt);
+    }
+    if (this.pilot.satBurn && S.prop <= 0) {
+      this.pilot.satBurn = false;
+      S.burning = false;
+      this.log('warn', 'orbit', 'pilot', '卫星推进剂耗尽，主发动机关机');
+    }
 
     // ---- 参考姿态与控制 ----
     const st = S.settings;
@@ -931,7 +1051,29 @@ export class MissionSim {
     let tauRcs: Vec3 = [0, 0, 0];
     let rcsOn = false;
     const rcsMax = sc.rcs.thrust * sc.rcs.arm * 2;
-    if (st.mode === 'OFF') {
+    if (this.pilot.on) {
+      // 手动姿态：杆量按飞轮力矩上限施加，松杆时飞轮做速率阻尼保持当前姿态。
+      // 杆量 [俯仰, 偏航, 滚转] 对应本体 [Y, Z, X] 轴；点火期间由推力器承担，以压住发动机偏心力矩。
+      const inp = this.pilot.input;
+      const lim = S.burning ? rcsMax : sc.rw.tauMax;
+      const damp = mulMV(I, wK).map((x) => -x * (S.burning ? 0.6 : 0.2)) as Vec3;
+      const stick: Vec3 = [inp[2], inp[0], inp[1]];
+      const tauCmd = stick.map((x, i) => clamp(x !== 0 ? x * lim * 0.8 : damp[i], -lim, lim)) as Vec3;
+      S.qRef = S.q;
+      S.attErr = [0, 0, 0];
+      S.attErrAngle = 0;
+      S.rateErr = wK;
+      if (S.burning) {
+        tauRcs = tauCmd;
+        rcsOn = true;
+      } else {
+        const al = allocateWheels(S.axes, tauCmd, S.h, sc.rw.hMax, sc.rw.tauMax);
+        hdot = al.hdot;
+        S.wheelSat = al.saturated;
+      }
+      const hn = norm(hWheel);
+      if (hn > 0.15 * sc.rw.hMax) mCmd = desatDipole(hWheel, bMeas, st.desatGain * (hn > 0.6 * sc.rw.hMax ? 4 : 1), sc.mtq.mMax);
+    } else if (st.mode === 'OFF') {
       S.attErrAngle = 0;
     } else if (st.mode === 'DETUMBLE') {
       S.qRef = S.q;
@@ -1433,6 +1575,7 @@ export class MissionSim {
     return {
       t: this.t, utcMs: this.utcMs, phase: this.phase, gmst: th, sunEci: unit(this.sunCache.sun), moonEci: this.sunCache.moon,
       rocket, sat, debris, stations, maneuvers: this.maneuvers.slice(-12), stepDt: this.stepDt, result: this.result,
+      pilot: { on: this.pilot.on, input: this.pilot.input, throttle: this.pilot.throttle },
     };
   }
 

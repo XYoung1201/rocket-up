@@ -205,4 +205,7 @@ export const LAUNCH_SITES: LaunchSite[] = [
   { id: 'xichang', name: '西昌', lat: 28.246, lon: 102.027, alt: 1830 },
   { id: 'kourou', name: '库鲁', lat: 5.239, lon: -52.768, alt: 15 },
   { id: 'canaveral', name: '卡纳维拉尔角', lat: 28.562, lon: -80.577, alt: 5 },
+  { id: 'vandenberg', name: '范登堡', lat: 34.632, lon: -120.611, alt: 110 },
+  { id: 'baikonur', name: '拜科努尔', lat: 45.92, lon: 63.342, alt: 90 },
+  { id: 'tanegashima', name: '种子岛', lat: 30.4, lon: 130.975, alt: 20 },
 ];

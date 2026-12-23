@@ -8,6 +8,9 @@ import { Flyout } from './ui/panels';
 import { Instruments } from './ui/dock';
 import { Overview } from './ui/overview';
 import { icon, installSymbols } from './ui/icons';
+import { Pilot } from './ui/pilot';
+import { deck } from './ui/audio';
+import { bootConfig, copyShareLink, screenshot } from './ui/tools';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const body = document.body;
@@ -17,6 +20,7 @@ const world = new World($<HTMLCanvasElement>('gl'));
 const panel = new Flyout(world);
 const data = new Instruments();
 const overview = new Overview();
+const pilot = new Pilot((m) => overview.notify(m, true));
 const compact = matchMedia('(max-width: 759px), (max-height: 539px)');
 const cameraButtons = document.querySelectorAll<HTMLButtonElement>('#cameras button');
 const cameraSelect = $<HTMLSelectElement>('cameraSelect');
@@ -92,6 +96,20 @@ compact.addEventListener('change', () => {
   placeSkip();
 });
 $('btnHide').addEventListener('click', () => setClean(true));
+const shoot = () => void screenshot(world).then((m) => overview.notify(m, true));
+$('btnShot').addEventListener('click', shoot);
+$('btnShare').addEventListener('click', () => void copyShareLink().then((m) => overview.notify(m, true)));
+function soundIcon() {
+  const b = $('btnSound');
+  const off = deck.prefs.muted;
+  b.replaceChildren(icon(off ? 'mute' : 'sound'));
+  b.title = off ? '打开声音（M）' : '静音（M）';
+  b.setAttribute('aria-label', b.title);
+}
+soundIcon();
+deck.onChange(soundIcon);
+$('btnSound').addEventListener('click', () => deck.toggleMute());
+$('btnStep').addEventListener('click', () => overview.stepOnce());
 $('btnFull').addEventListener('click', toggleFull);
 async function toggleFull() {
   try {
@@ -142,6 +160,10 @@ addEventListener('keydown', (e) => {
   const control = focus.matches('input[type=checkbox],input[type=radio],input[type=range]');
   if (e.key !== 'Escape' && (focus.isContentEditable || (!control && focus.matches('select,textarea,input')))) return;
   if (e.key === ' ' && (control || focus.matches('button:focus-visible,summary'))) return;
+  if (!e.ctrlKey && pilot.key(e)) {
+    e.preventDefault();
+    return;
+  }
   if (e.repeat && !['.', ',', '<', '>'].includes(e.key)) return;
   switch (e.key.toLowerCase()) {
     case ' ':
@@ -155,6 +177,22 @@ addEventListener('keydown', (e) => {
     case ',':
     case '<':
       overview.step(-1);
+      break;
+    case 'p':
+      shoot();
+      break;
+    case 'n':
+      overview.stepOnce();
+      break;
+    case 'm':
+      overview.notify(deck.toggleMute() ? '已静音' : '声音已打开', true);
+      break;
+    case 'b':
+      if (deck.trackCount) deck.next();
+      else overview.notify('尚未载入背景音乐，可在 设置 › 声音 中选择本地文件夹', true);
+      break;
+    case '?':
+      panel.open('view');
       break;
     case 'h':
       setClean(!body.classList.contains('ui-hidden'));
@@ -207,6 +245,8 @@ function syncPhase(tm: Telemetry) {
       data.show('');
       if (tm.phase === 'PRELAUNCH') world.setMode('pad');
     } else panel.refresh();
+    // 直接入轨或星箭分离后，发射台与跟随机位失效，转到卫星机位。
+    if (tm.sat && !sat && (world.mode === 'pad' || world.mode === 'chase')) world.setMode('sat');
   }
   phase = tm.phase;
   sat = !!tm.sat;
@@ -228,10 +268,14 @@ function loop(now: number) {
   if (now - lastSlow >= 80) {
     lastSlow = now;
     overview.update(tm);
+    pilot.update(tm);
+    deck.update(tm);
     updateCameras();
     panel.tick(tm);
     data.draw(tm);
   }
 }
+const restored = bootConfig();
 store.connect();
+if (restored) overview.notify(restored, true);
 requestAnimationFrame(loop);

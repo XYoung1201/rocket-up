@@ -1,0 +1,329 @@
+/**
+ * 声音：WebAudio 合成音效（倒计时、发动机轰鸣、分离、入轨）与按飞行阶段切换的背景音乐。
+ * 背景音乐来自两处：部署目录 music/playlist.json（不随仓库分发），或用户临时选择的本地文件夹。
+ */
+import type { SimEvent, Telemetry } from '@rocket-up/core';
+import { store } from '../net';
+
+export type MusicPhase = 'pre' | 'flight' | 'orbit';
+export const PHASE_NAMES: Record<MusicPhase, string> = { pre: '起飞前', flight: '飞行中', orbit: '入轨后' };
+const FOLDER_ALIASES: Record<MusicPhase, string[]> = {
+  pre: ['起飞前', 'prelaunch', 'pre', 'countdown'],
+  flight: ['飞行中', 'ascent', 'flight', 'launch'],
+  orbit: ['入轨后', 'orbit', 'inorbit', 'space'],
+};
+const AUDIO_EXT = /\.(ogg|oga|mp3|m4a|aac|wav|flac|opus|webm)$/i;
+const PREF = 'rocket-up:audio';
+
+interface Track {
+  name: string;
+  url: string;
+}
+
+interface Prefs {
+  muted: boolean;
+  sfx: boolean;
+  music: boolean;
+  sfxVol: number;
+  musicVol: number;
+}
+
+export class SoundDeck {
+  prefs: Prefs = { muted: false, sfx: true, music: true, sfxVol: 0.7, musicVol: 0.45 };
+  lists: Record<MusicPhase, Track[]> = { pre: [], flight: [], orbit: [] };
+  source = '';
+  nowPlaying = '';
+  private ctx: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
+  private rumble: { src: AudioBufferSourceNode; gain: GainNode; filter: BiquadFilterNode } | null = null;
+  private players: HTMLAudioElement[] = [new Audio(), new Audio()];
+  private active = 0;
+  private phase: MusicPhase | null = null;
+  private index: Record<MusicPhase, number> = { pre: 0, flight: 0, orbit: 0 };
+  private lastBeep = 99;
+  private fadeTimer = 0;
+  private listeners = new Set<() => void>();
+  private localUrls: string[] = [];
+
+  constructor() {
+    try {
+      Object.assign(this.prefs, JSON.parse(localStorage.getItem(PREF) ?? '{}'));
+    } catch {
+      /* 偏好损坏时使用默认值 */
+    }
+    for (const p of this.players) {
+      p.preload = 'auto';
+      p.addEventListener('ended', () => this.next());
+    }
+    // 浏览器要求用户操作后才能出声。
+    const unlock = () => {
+      this.ensure();
+      void this.ctx?.resume();
+      this.applyMusic();
+    };
+    addEventListener('pointerdown', unlock, { once: true });
+    addEventListener('keydown', unlock, { once: true });
+    store.on('events', () => this.events(store.newEvents));
+    void this.loadPlaylist();
+  }
+
+  onChange(fn: () => void) {
+    this.listeners.add(fn);
+  }
+  private changed() {
+    localStorage.setItem(PREF, JSON.stringify(this.prefs));
+    this.listeners.forEach((f) => f());
+  }
+
+  set<K extends keyof Prefs>(k: K, v: Prefs[K]) {
+    this.prefs[k] = v;
+    this.levels();
+    this.applyMusic();
+    this.changed();
+  }
+  toggleMute() {
+    this.set('muted', !this.prefs.muted);
+    return this.prefs.muted;
+  }
+
+  get trackCount() {
+    return this.lists.pre.length + this.lists.flight.length + this.lists.orbit.length;
+  }
+
+  /** 部署者可在 music/ 下放置曲目并生成 playlist.json（见 README）。 */
+  private async loadPlaylist() {
+    try {
+      const base = import.meta.env.BASE_URL + 'music/';
+      const res = await fetch(base + 'playlist.json', { cache: 'no-cache' });
+      if (!res.ok || !(res.headers.get('content-type') ?? '').includes('json')) return;
+      const data = (await res.json()) as Record<string, unknown>;
+      let n = 0;
+      for (const phase of Object.keys(FOLDER_ALIASES) as MusicPhase[]) {
+        const key = Object.keys(data).find((k) => FOLDER_ALIASES[phase].includes(k.toLowerCase()) || FOLDER_ALIASES[phase].includes(k));
+        const items = key && Array.isArray(data[key]) ? (data[key] as unknown[]) : [];
+        this.lists[phase] = items
+          .filter((x): x is string => typeof x === 'string' && AUDIO_EXT.test(x) && !x.includes('..') && !/^[a-z]+:/i.test(x))
+          .map((x) => ({ name: trackName(x), url: base + x.split('/').map(encodeURIComponent).join('/') }));
+        n += this.lists[phase].length;
+      }
+      if (n && !this.localUrls.length) {
+        this.source = `站点曲库 · ${n} 首`;
+        this.changed();
+        this.applyMusic();
+      }
+    } catch {
+      /* 没有曲库时静默 */
+    }
+  }
+
+  /** 用户选择本地文件夹：按一级子文件夹名（起飞前 / 飞行中 / 入轨后）归类；没有子文件夹时三个阶段共用。 */
+  useLocalFiles(files: FileList | File[]) {
+    const list = Array.from(files).filter((f) => AUDIO_EXT.test(f.name));
+    if (!list.length) return 0;
+    this.localUrls.forEach((u) => URL.revokeObjectURL(u));
+    this.localUrls = [];
+    const lists: Record<MusicPhase, Track[]> = { pre: [], flight: [], orbit: [] };
+    const loose: Track[] = [];
+    for (const f of list.sort((a, b) => a.name.localeCompare(b.name, 'zh'))) {
+      const url = URL.createObjectURL(f);
+      this.localUrls.push(url);
+      const parts = ((f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name).split('/');
+      const folders = parts.slice(0, -1).map((x) => x.toLowerCase());
+      const phase = (Object.keys(FOLDER_ALIASES) as MusicPhase[]).find((p) => folders.some((d) => FOLDER_ALIASES[p].includes(d)));
+      (phase ? lists[phase] : loose).push({ name: trackName(f.name), url });
+    }
+    for (const p of Object.keys(lists) as MusicPhase[]) if (!lists[p].length) lists[p] = loose.length ? loose : [];
+    this.lists = lists;
+    this.index = { pre: 0, flight: 0, orbit: 0 };
+    this.source = `本地文件夹 · ${list.length} 首`;
+    this.phase = null;
+    this.changed();
+    this.applyMusic();
+    return list.length;
+  }
+
+  next() {
+    const p = this.phase;
+    if (!p || !this.lists[p].length) return;
+    this.index[p] = (this.index[p] + 1) % this.lists[p].length;
+    this.play(p, true);
+  }
+
+  private ensure() {
+    if (this.ctx) return;
+    const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AC) return;
+    this.ctx = new AC();
+    this.master = this.ctx.createGain();
+    this.master.connect(this.ctx.destination);
+    this.sfxBus = this.ctx.createGain();
+    this.sfxBus.connect(this.master);
+    this.levels();
+  }
+
+  private levels() {
+    if (this.master) this.master.gain.value = this.prefs.muted ? 0 : 1;
+    if (this.sfxBus) this.sfxBus.gain.value = this.prefs.sfx ? this.prefs.sfxVol : 0;
+    for (const p of this.players) p.muted = this.prefs.muted;
+    this.players[this.active].volume = this.prefs.musicVol;
+  }
+
+  private phaseOf(tm: Telemetry): MusicPhase {
+    if (tm.sat) return 'orbit';
+    return tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN' ? 'pre' : 'flight';
+  }
+
+  private applyMusic() {
+    const tm = store.tm;
+    if (!tm) return;
+    const want = this.prefs.music && !this.prefs.muted ? this.phaseOf(tm) : null;
+    if (!want || !this.lists[want].length) {
+      this.phase = want;
+      this.fadeOut(this.players[this.active]);
+      this.nowPlaying = '';
+      return;
+    }
+    if (want !== this.phase) this.play(want, false);
+  }
+
+  private play(phase: MusicPhase, skip: boolean) {
+    this.phase = phase;
+    const list = this.lists[phase];
+    const track = list[this.index[phase] % list.length];
+    const old = this.players[this.active];
+    this.active = 1 - this.active;
+    const cur = this.players[this.active];
+    cur.src = track.url;
+    cur.volume = 0;
+    cur.muted = this.prefs.muted;
+    void cur.play().catch(() => {
+      /* 未获得播放许可时等待下一次用户操作 */
+    });
+    this.nowPlaying = track.name;
+    this.fadeOut(old, skip ? 0.6 : 2.5);
+    const target = this.prefs.musicVol;
+    const t0 = performance.now();
+    clearInterval(this.fadeTimer);
+    this.fadeTimer = window.setInterval(() => {
+      const f = Math.min(1, (performance.now() - t0) / ((skip ? 0.6 : 2.5) * 1000));
+      cur.volume = target * f;
+      if (f >= 1) clearInterval(this.fadeTimer);
+    }, 50);
+    this.listeners.forEach((fn) => fn());
+  }
+
+  private fadeOut(p: HTMLAudioElement, sec = 1.5) {
+    if (p.paused) return;
+    const v0 = p.volume;
+    const t0 = performance.now();
+    const id = window.setInterval(() => {
+      const f = Math.min(1, (performance.now() - t0) / (sec * 1000));
+      p.volume = v0 * (1 - f);
+      if (f >= 1) {
+        clearInterval(id);
+        p.pause();
+      }
+    }, 50);
+  }
+
+  /** 每帧调用：阶段切换音乐、倒计时提示音、发动机轰鸣。 */
+  update(tm: Telemetry) {
+    if (this.phase !== (this.prefs.music && !this.prefs.muted ? this.phaseOf(tm) : null)) this.applyMusic();
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (tm.phase === 'COUNTDOWN' && tm.t < 0) {
+      const s = Math.ceil(-tm.t);
+      if (s <= 10 && s < this.lastBeep && store.running) this.beep(s <= 3 ? 1320 : 880, 0.09);
+      this.lastBeep = s;
+    } else this.lastBeep = 99;
+    const R = tm.rocket;
+    // 发动机轰鸣：随推力增大、随环境大气压降低而衰减，暂停时静音。
+    const loud = R && R.thrust > 0 && store.running && !tm.sat ? Math.min(1, R.thrust / 8e6) * (0.25 + 0.75 * Math.min(1, R.ambientP / 101325)) : 0;
+    this.engine(loud);
+  }
+
+  private engine(level: number) {
+    const ctx = this.ctx!;
+    if (!this.rumble && level > 0.01) {
+      const len = ctx.sampleRate * 2;
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      let b = 0;
+      for (let i = 0; i < len; i++) {
+        // 褐噪声：积分白噪声，低频厚重。
+        b = (b + 0.02 * (Math.random() * 2 - 1)) / 1.02;
+        d[i] = b * 3.5;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 420;
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      src.connect(filter).connect(gain).connect(this.sfxBus!);
+      src.start();
+      this.rumble = { src, gain, filter };
+    }
+    if (!this.rumble) return;
+    const now = ctx.currentTime;
+    this.rumble.gain.gain.setTargetAtTime(level * 0.9, now, 0.25);
+    this.rumble.filter.frequency.setTargetAtTime(180 + level * 520, now, 0.3);
+    if (level <= 0.01 && this.rumble.gain.gain.value < 0.005) {
+      this.rumble.src.stop();
+      this.rumble = null;
+    }
+  }
+
+  private beep(freq: number, dur: number, type: OscillatorType = 'sine', vol = 0.25) {
+    const ctx = this.ctx!;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    const t = ctx.currentTime;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(this.sfxBus!);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
+  /** 分离、点火等瞬态：短促低频冲击。 */
+  private thump(vol = 0.6) {
+    const ctx = this.ctx!;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    const t = ctx.currentTime;
+    o.frequency.setValueAtTime(120, t);
+    o.frequency.exponentialRampToValueAtTime(38, t + 0.35);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+    o.connect(g).connect(this.sfxBus!);
+    o.start(t);
+    o.stop(t + 0.5);
+  }
+
+  private chime(notes: number[], gap = 0.12) {
+    notes.forEach((f, i) => setTimeout(() => this.ctx && this.beep(f, 0.5, 'triangle', 0.18), i * gap * 1000));
+  }
+
+  private events(list: SimEvent[]) {
+    if (!this.ctx || this.ctx.state !== 'running' || !this.prefs.sfx) return;
+    for (const e of list) {
+      if (/^(bsep|fairing|sep\d*|sep)$/.test(e.key)) this.thump();
+      else if (/^ign\d+$|^burn2$|^ign$/.test(e.key)) this.thump(0.35);
+      else if (e.key === 'orbit' && e.level === 'success') this.chime([660, 880, 1320]);
+      else if (e.key === 'cut' && e.level === 'success') this.chime([880, 1320], 0.1);
+      else if (e.level === 'fail') this.chime([440, 330, 220], 0.18);
+    }
+  }
+}
+
+function trackName(path: string) {
+  return decodeURIComponent(path.split('/').pop() ?? path).replace(AUDIO_EXT, '');
+}
+
+export const deck = new SoundDeck();

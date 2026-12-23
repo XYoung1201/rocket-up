@@ -76,6 +76,8 @@
         <div id="notice" role="status" hidden></div>
         <div class="control-row">
           <button id="btnPlay" class="btn" hidden></button>
+          <button id="btnPilot" class="btn secondary" title="手动驾驶（G）" aria-label="手动驾驶" aria-pressed="false" data-icon="manual" hidden></button>
+          <button id="btnStep" class="btn secondary" title="单步推进 1 秒（N）" aria-label="单步推进 1 秒" data-icon="step" hidden></button>
           <button id="quickLaunch" class="btn go" disabled><i data-icon="launch"></i>开始倒计时<kbd>L</kbd></button>
           <button id="reset" class="btn secondary" title="复位任务" aria-label="复位任务" data-icon="reset" hidden></button>
         </div>
@@ -97,12 +99,15 @@
           <button data-cam="orbit" title="轨道全景（4）">轨道</button>
         </nav>
         <nav class="tools" aria-label="画面工具">
+          <button id="btnShot" class="icon" title="截图导出 PNG（P）" aria-label="截图导出 PNG" data-icon="shot"></button>
+          <button id="btnShare" class="icon" title="复制分享链接" aria-label="复制分享链接" data-icon="share"></button>
+          <button id="btnSound" class="icon" title="声音（M）" aria-label="声音开关" data-icon="sound"></button>
           <button data-panel="view" class="icon" title="显示与环境设置" aria-label="显示与环境设置" data-icon="settings"></button>
           <button id="btnHide" class="icon" title="隐藏界面，轻触画面恢复（H）" aria-label="隐藏界面" data-icon="hide"></button>
           <button id="btnFull" class="icon" title="全屏（F）" aria-label="全屏" data-icon="full"></button>
         </nav>
       </header>
-      <div id="stage" aria-hidden="true"></div>
+      <div id="stage"><div id="pilotBar" role="status" hidden></div></div>
       <section id="dock" aria-label="飞行数据">
         <div id="instruments">
           <dl id="metrics"></dl>
@@ -118,9 +123,9 @@
             <h2 id="dockTitle"></h2>
             <div id="tmTabs" class="tabs"></div>
             <div id="dockExtra"></div>
-            <a id="csv" download="rocket-up-telemetry.csv" class="text-button" title="导出遥测 CSV" aria-label="导出遥测 CSV"
-              ><i data-icon="download"></i><span>导出 CSV</span></a
-            >
+            <button id="csv" class="text-button" title="导出遥测 CSV" aria-label="导出遥测 CSV">
+              <i data-icon="download"></i><span>导出 CSV</span>
+            </button>
             <button id="dockSize" class="icon" title="展开数据面板" aria-label="展开数据面板" data-icon="expand"></button>
             <button id="dockClose" class="icon" title="关闭面板（Esc）" aria-label="关闭数据面板" data-icon="close"></button>
           </div>

@@ -4,10 +4,14 @@ import type { MissionConfig, TargetConfig, EnvOptions } from './types';
 
 export const TARGET_PRESETS: (TargetConfig & { id: string; desc: string })[] = [
   { id: 'leo400', name: 'LEO 400 km', perigeeAlt: 400, apogeeAlt: 400, inc: 41.5, desc: '近地圆轨道，直接入轨' },
+  { id: 'leo200', name: 'LEO 200 km', perigeeAlt: 200, apogeeAlt: 200, inc: 42.0, desc: '极低轨道，大气阻力显著，轨道寿命短' },
   { id: 'leo250', name: 'LEO 250 km', perigeeAlt: 250, apogeeAlt: 250, inc: 42.0, desc: '低轨停泊轨道' },
+  { id: 'sso500', name: 'SSO 500 km', perigeeAlt: 500, apogeeAlt: 500, inc: 97.4, desc: '太阳同步遥感轨道' },
   { id: 'sso600', name: 'SSO 600 km', perigeeAlt: 600, apogeeAlt: 600, inc: 97.8, desc: '太阳同步，两次点火入轨' },
   { id: 'gto', name: 'GTO 200 × 35786 km', perigeeAlt: 200, apogeeAlt: 35786, inc: 28.5, desc: '地球同步转移轨道' },
   { id: 'meo', name: 'MEO 1500 km', perigeeAlt: 1500, apogeeAlt: 1500, inc: 55, desc: '中高轨，远地点圆化' },
+  { id: 'meo2000', name: 'MEO 2000 km', perigeeAlt: 2000, apogeeAlt: 2000, inc: 55, desc: '中轨，远地点圆化' },
+  { id: 'heo', name: 'HEO 600 × 39700 km', perigeeAlt: 600, apogeeAlt: 39700, inc: 63.4, desc: '闪电轨道，临界倾角冻结近地点' },
 ];
 
 export const defaultEnv = (): EnvOptions => ({
@@ -36,3 +40,13 @@ export function defaultMissionConfig(): MissionConfig {
     seed: 20261218,
   };
 }
+
+/** 典型任务：一键配置运载器、载荷、发射场与目标轨道。 */
+export const MISSION_PRESETS: { id: string; name: string; desc: string; launcherId: string; satelliteIndex: number; siteId: string; targetId: string }[] = [
+  { id: 'leo-remote', name: '近地遥感', desc: 'RU-2 文昌 → LEO 400 km', launcherId: 'ru2', satelliteIndex: 0, siteId: 'wenchang', targetId: 'leo400' },
+  { id: 'sso-imaging', name: '太阳同步成像', desc: 'RU-2 太原 → SSO 600 km 两次点火', launcherId: 'ru2', satelliteIndex: 0, siteId: 'taiyuan', targetId: 'sso600' },
+  { id: 'gto-comm', name: '同步转移通信', desc: 'RU-5H 西昌 → GTO', launcherId: 'ru5h', satelliteIndex: 0, siteId: 'xichang', targetId: 'gto' },
+  { id: 'smallsat', name: '固体快响小卫星', desc: 'RU-1S 酒泉 → SSO 500 km', launcherId: 'ru1s', satelliteIndex: 1, siteId: 'jiuquan', targetId: 'sso500' },
+  { id: 'equatorial', name: '赤道低倾角', desc: 'RU-2 库鲁 → LEO 400 km', launcherId: 'ru2', satelliteIndex: 0, siteId: 'kourou', targetId: 'leo400' },
+  { id: 'molniya', name: '闪电轨道', desc: 'RU-5H 拜科努尔 → HEO 63.4°', launcherId: 'ru5h', satelliteIndex: 1, siteId: 'baikonur', targetId: 'heo' },
+];

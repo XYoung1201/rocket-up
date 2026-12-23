@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { defaultMissionConfig, type MissionConfig } from '@rocket-up/core';
-import { Session, sessions, catalog, type ClientMsg } from './session.js';
+import { Session, catalog, type ClientMsg } from '@rocket-up/core';
 import { planAscentAsync } from './planner.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -77,9 +77,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+const sessions = new Map<string, Session>();
+
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1 << 20 });
 wss.on('connection', (ws) => {
-  const session = new Session(ws);
+  const session = new Session((msg) => {
+    if (ws.readyState === 1) ws.send(JSON.stringify(msg));
+  }, planAscentAsync);
+  sessions.set(session.id, session);
   ws.on('message', (data) => {
     try {
       session.handle(JSON.parse(data.toString()) as ClientMsg);
@@ -87,7 +92,10 @@ wss.on('connection', (ws) => {
       ws.send(JSON.stringify({ type: 'error', message: (e as Error).message }));
     }
   });
-  ws.on('close', () => session.dispose());
+  ws.on('close', () => {
+    session.dispose();
+    sessions.delete(session.id);
+  });
 });
 
 server.listen({ port: PORT, host: process.env.ROCKET_UP_HOST }, () => {
