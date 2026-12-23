@@ -103,6 +103,8 @@ export class SolarView {
   private pathRel: Vec3[] = []; // 预测轨迹（日心，m），首点为计算时刻航天器位置
   private info: { closestKm: number | null; arriveMs: number | null } = { closestKm: null, arriveMs: null };
   focus = new T.Vector3();
+  /** 未手动缩放时建议的观察距离 */
+  fitDist = 420;
 
   constructor() {
     const base = import.meta.env.BASE_URL + 'textures/';
@@ -284,6 +286,7 @@ export class SolarView {
       this.ideal.visible = true;
     } else this.ideal.visible = false;
 
+    const cam0 = this.camera;
     // 尺寸：行星与航天器随观察距离放大，远景下仍看得见
     const k = Math.min(40, Math.max(1, dist / 75));
     for (const b of this.bodies.values()) b.scale.setScalar(k);
@@ -293,8 +296,21 @@ export class SolarView {
     this.arrive.rotation.z = performance.now() * 0.0008;
 
     // 相机：环绕焦点（默认太阳；有目标行星时取地球与目标的中点）
+    // 取景：包住太阳、地球、目标行星和探测器的已飞 / 预测轨迹，按包围盒中心环绕，并给出建议距离
     const focus = new T.Vector3();
-    if (target) focus.copy(this.bodies.get('earth')!.position).add(this.bodies.get(target)!.position).multiplyScalar(0.5);
+    if (target) {
+      const box = new T.Box3();
+      box.expandByPoint(this.sun.position);
+      box.expandByPoint(this.bodies.get('earth')!.position);
+      box.expandByPoint(this.bodies.get(target)!.position);
+      const v = new T.Vector3();
+      for (const p of this.pathRel) box.expandByPoint(toScene(p, v));
+      if (this.craft.visible) box.expandByPoint(this.craft.position);
+      box.getCenter(focus);
+      const radius = box.getSize(v).length() / 2;
+      const half = Math.atan(Math.tan(T.MathUtils.degToRad(cam0.fov / 2)) * Math.min(1, aspect));
+      this.fitDist = Math.max(120, (radius / Math.sin(half)) * 1.08);
+    } else this.fitDist = 420;
     this.focus.lerp(focus, 0.08);
     const cam = this.camera;
     cam.aspect = aspect;

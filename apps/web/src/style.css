@@ -2570,3 +2570,24 @@ dialog h2 {
 .xfer-strip[hidden] {
   display: none;
 }
+
+/* 底部控制行：按钮多时（暂停 + 手动驾驶 + 单步 + 复位）一起收缩，不溢出侧栏 */
+#actions .control-row {
+  min-width: 0;
+}
+#actions .control-row > .btn {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+#reset,
+#btnStep,
+#btnPilot {
+  flex: 0 1 52px;
+  min-width: 36px;
+  width: auto;
+}
+#actions .control-row:has(#btnStep:not([hidden])):has(#btnPilot:not([hidden])) #btnPlay {
+  padding-inline: 8px;
+  gap: 6px;
+}

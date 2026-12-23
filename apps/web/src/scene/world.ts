@@ -384,6 +384,7 @@ export class World extends FlightCamera {
       }
       if (this.mode === 'solar') {
         this.solar ??= new SolarView();
+        if (!this.manual) this.solarDist += (this.solar.fitDist - this.solarDist) * Math.min(1, dtReal * 2);
         this.solarLabels = this.solar.update(tm, this.crop.z / Math.max(1, this.crop.w), this.az, this.el, this.solarDist, this.renderer.getPixelRatio());
         this.solar.render(this.renderer);
       } else {
