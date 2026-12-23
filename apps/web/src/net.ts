@@ -304,6 +304,13 @@ export class Store {
 }
 
 export const lerpV = (a: Vec3, b: Vec3, f: number): Vec3 => [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+/** 位置的三次 Hermite 插值（用两端速度）：高倍速下快照间隔长，线性插值会切割轨道弧线。 */
+export const hermiteR = (ra: Vec3, va: Vec3, rb: Vec3, vb: Vec3, dt: number, f: number): Vec3 => {
+  if (!(dt > 0)) return lerpV(ra, rb, f);
+  const f2 = f * f, f3 = f2 * f;
+  const h00 = 2 * f3 - 3 * f2 + 1, h10 = f3 - 2 * f2 + f, h01 = -2 * f3 + 3 * f2, h11 = f3 - f2;
+  return [0, 1, 2].map((i) => h00 * ra[i] + h10 * dt * va[i] + h01 * rb[i] + h11 * dt * vb[i]) as Vec3;
+};
 export const slerpQ = (a: Quat, b: Quat, f: number): Quat => qSlerp(a, b, f);
 
 export const store = new Store();

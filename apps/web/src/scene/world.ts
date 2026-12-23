@@ -4,7 +4,7 @@ import { FramePipeline } from './pipeline';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Telemetry, Vec3, DebrisSnap } from '@rocket-up/core';
 import { eciToEcef, norm } from '@rocket-up/core';
-import { store, lerpV, slerpQ } from '../net';
+import { store, lerpV, slerpQ, hermiteR } from '../net';
 import { EarthSystem, cameraAltitude, planetOccludes, R as RE } from './earth';
 import { RocketModel } from './rocket';
 import { SatelliteModel } from './satellite';
@@ -72,6 +72,8 @@ export class World extends FlightCamera {
   private lastCrop = new THREE.Vector4(-1, -1, -1, -1);
   private labelDivs = new Map<string, HTMLDivElement>();
   private solar: SolarView | null = null;
+  /** 空闲时提前创建太阳系场景并开始加载行星贴图，首次切换机位即可显示完整画面 */
+  private solarWarm = setTimeout(() => (this.solar ??= new SolarView()), 6000);
   private solarLabels: SolarLabel[] = [];
   private previousTime: number | null = null;
   private satDetached = false;
@@ -223,7 +225,7 @@ export class World extends FlightCamera {
       b.rocket && a.rocket
         ? {
             ...tm.rocket!,
-            r: lerpV(a.rocket.r, b.rocket.r, f),
+            r: hermiteR(a.rocket.r, a.rocket.v, b.rocket.r, b.rocket.v, b.t - a.t, f),
             q: slerpQ(a.rocket.q, b.rocket.q, f),
             v: lerpV(a.rocket.v, b.rocket.v, f),
             alt: THREE.MathUtils.lerp(a.rocket.alt, b.rocket.alt, f),
@@ -237,7 +239,7 @@ export class World extends FlightCamera {
       b.sat && a.sat
         ? {
             ...tm.sat!,
-            r: lerpV(a.sat.r, b.sat.r, f),
+            r: hermiteR(a.sat.r, a.sat.v, b.sat.r, b.sat.v, b.t - a.t, f),
             q: slerpQ(a.sat.q, b.sat.q, f),
             qRef: slerpQ(a.sat.qRef, b.sat.qRef, f),
             v: lerpV(a.sat.v, b.sat.v, f),
@@ -382,7 +384,7 @@ export class World extends FlightCamera {
       }
       if (this.mode === 'solar') {
         this.solar ??= new SolarView();
-        this.solarLabels = this.solar.update(tm, this.crop.z / Math.max(1, this.crop.w), this.az, this.el, this.solarDist);
+        this.solarLabels = this.solar.update(tm, this.crop.z / Math.max(1, this.crop.w), this.az, this.el, this.solarDist, this.renderer.getPixelRatio());
         this.solar.render(this.renderer);
       } else {
         this.earth.renderClouds(this.camera);

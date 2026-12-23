@@ -24,7 +24,7 @@ export function planetOccludes(eye: T.Vector3, target: T.Vector3, center: T.Vect
   return a.addScaledVector(v, k).lengthSq() < (R - 0.001) ** 2;
 }
 
-function starField() {
+export function starField() {
   const n = 17500;
   const pos = new Float32Array(n * 3),
     color = new Float32Array(n * 3),

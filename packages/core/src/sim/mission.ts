@@ -1841,7 +1841,9 @@ export class MissionSim {
 
   private updateEphemeris() {
     // 远离地球（地月转移）时月球位置需要更频繁更新。
-    const far = this.xfer && this.xfer.stage !== 'parking' ? 2 : 30;
+    let far = this.xfer && this.xfer.stage !== 'parking' ? 2 : 30;
+    // 近月段（距月心 10 万 km 内）每步刷新，避免月球位置滞后造成的近月点误差
+    if (far === 2 && this.sat && norm(sub(this.sat.r, this.sunCache.moon)) < 1e8) far = 0;
     if (Math.abs(this.t - this.sunCache.t) < far) return;
     this.sunCache = { t: this.t, sun: sunPosition(this.jd), moon: moonPosition(this.jd) };
   }
@@ -1993,16 +1995,30 @@ export class MissionSim {
     // 逃逸双曲线：外推 5 天；地月转移大椭圆：外推一个周期。
     if (hyper || el.e > 0.3) {
       // 大偏心率：按局部轨道周期自适应步长，保证近地点处精度。
-      const span = hyper ? 5 * 86400 : el.period;
+      // 地月 / 逃逸任务：外推计入月球与太阳引力（随时间更新星历），预测线与实际飞行一致。
+      const third = !!this.xfer && this.xfer.stage !== 'parking';
+      const span = third ? 10 * 86400 : hyper ? 5 * 86400 : el.period;
       let t = 0;
       out.push(r);
       while (t < span && out.length < n * 3) {
         const rn = norm(r);
         let h = 0.004 * 2 * Math.PI * Math.sqrt(rn ** 3 / MU_EARTH);
-        const sub = Math.max(1, Math.ceil(h / 120));
+        let hs = 120;
+        if (third) {
+          const dm = norm(sub3(r, moonPosition(this.jd + t / 86400)));
+          h = Math.min(h, Math.max(20, dm / 1.5e5) * 8);
+          if (dm < 6e7) hs = Math.max(5, dm / 4e5);
+        }
+        const nsub = Math.max(1, Math.ceil(h / hs));
         h = Math.min(h, span - t);
-        for (let k = 0; k < sub; k++) {
-          const s = rk4Trans(r, v, h / sub, (rr) => gravityAccel(rr, { j2: true, j3j4: false }));
+        for (let k = 0; k < nsub; k++) {
+          const jd = this.jd + (t + (k * h) / nsub) / 86400;
+          const moon = third ? moonPosition(jd) : null;
+          const sun = third ? sunPosition(jd) : null;
+          const s = rk4Trans(r, v, h / nsub, (rr) => {
+            const g = gravityAccel(rr, { j2: true, j3j4: false });
+            return moon && sun ? add(g, add(moonThirdBody(rr, moon), sunThirdBody(rr, sun))) : g;
+          });
           r = s.r; v = s.v;
         }
         t += h;
@@ -2140,6 +2156,8 @@ function lunarText(beta: number, missKm: number) {
 }
 
 /** 最大惯量主轴（近似取对角元最大者） */
+const sub3 = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
 function spinAxisIndex(I: Mat3) {
   return I[0] >= I[4] && I[0] >= I[8] ? 0 : I[4] >= I[8] ? 1 : 2;
 }

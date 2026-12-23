@@ -147,7 +147,7 @@ export class FlightCamera {
 
   /** 以载荷为参考保存分离前一帧的构图；切换浮动原点时不在 ECI 里追赶卫星。 */
   protected releasePayload(sat: SatelliteModel, t: number) {
-    if (this.mode === 'orbit' || this.mode === 'sat') return;
+    if (this.mode === 'orbit' || this.mode === 'sat' || this.mode === 'solar') return;
     const offset = this.focusPos.clone().sub(sat.root.getWorldPosition(new T.Vector3()));
     const line = this.camera.position.clone().sub(this.focusPos);
     const distance = line.length();
