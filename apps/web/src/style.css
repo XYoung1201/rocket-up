@@ -2591,3 +2591,35 @@ dialog h2 {
   padding-inline: 8px;
   gap: 6px;
 }
+/* 四个按钮同时出现时，小按钮收窄、间距收紧，把宽度让给“继续 / 暂停” */
+#actions .control-row:has(#btnStep:not([hidden])):has(#btnPilot:not([hidden])) {
+  gap: 8px;
+}
+#actions .control-row:has(#btnStep:not([hidden])):has(#btnPilot:not([hidden])) > :is(#reset, #btnStep, #btnPilot) {
+  flex: 0 0 40px;
+  min-width: 40px;
+  padding-inline: 0;
+}
+#actions .control-row > #btnPlay {
+  flex: 1 1 auto;
+  min-width: 84px;
+}
+/* 手机顶栏的机位名保持横排完整 */
+#cameraLabel {
+  white-space: nowrap;
+  flex: none;
+}
+/* 窄手机：顶栏图标收紧，机位名和六个工具图标一起放得下 */
+@media (max-width: 420px) {
+  #topbar .icon {
+    width: 36px;
+    height: 40px;
+  }
+  #topbar .tools {
+    gap: 2px;
+  }
+  #pickCamera {
+    gap: 6px;
+    padding: 0 4px;
+  }
+}

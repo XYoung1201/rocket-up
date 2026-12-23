@@ -296,20 +296,35 @@ export class SolarView {
     this.arrive.rotation.z = performance.now() * 0.0008;
 
     // 相机：环绕焦点（默认太阳；有目标行星时取地球与目标的中点）
-    // 取景：包住太阳、地球、目标行星和探测器的已飞 / 预测轨迹，按包围盒中心环绕，并给出建议距离
+    // 取景：包住太阳、地球、目标行星、交会圆环和探测器的已飞 / 预测轨迹。
+    // 在当前视线方向下逐点求“恰好放进视锥”所需的距离（含天体与圆环的显示半径），窄屏同样适用
     const focus = new T.Vector3();
     if (target) {
+      const pts: [T.Vector3, number][] = [];
+      const tgt = this.bodies.get(target)!;
+      pts.push([this.sun.position, 7 * this.sun.scale.x]);
+      pts.push([this.bodies.get('earth')!.position, (dispRadius(PLANETS.earth.radius) + 2) * k]);
+      pts.push([tgt.position, (dispRadius(PLANETS[target].radius) + 2) * k]);
+      if (this.arrive.visible) pts.push([this.arrive.position, 2.6 * k]);
+      if (this.craft.visible) pts.push([this.craft.position, 2 * k]);
+      for (const q of this.pathRel) pts.push([toScene(q, new T.Vector3()), 0]);
       const box = new T.Box3();
-      box.expandByPoint(this.sun.position);
-      box.expandByPoint(this.bodies.get('earth')!.position);
-      box.expandByPoint(this.bodies.get(target)!.position);
-      const v = new T.Vector3();
-      for (const p of this.pathRel) box.expandByPoint(toScene(p, v));
-      if (this.craft.visible) box.expandByPoint(this.craft.position);
+      for (const [q] of pts) box.expandByPoint(q);
       box.getCenter(focus);
-      const radius = box.getSize(v).length() / 2;
-      const half = Math.atan(Math.tan(T.MathUtils.degToRad(cam0.fov / 2)) * Math.min(1, aspect));
-      this.fitDist = Math.max(120, (radius / Math.sin(half)) * 1.08);
+      // 相机基：back 指向相机，right / up 为屏幕方向
+      const back = new T.Vector3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az));
+      const right = new T.Vector3().crossVectors(new T.Vector3(0, 1, 0), back).normalize();
+      const up = new T.Vector3().crossVectors(back, right);
+      const tanV = Math.tan(T.MathUtils.degToRad(cam0.fov / 2)) * 0.86;
+      const tanH = tanV * Math.max(0.2, aspect);
+      const rel = new T.Vector3();
+      let need = 120;
+      for (const [q, pad] of pts) {
+        rel.subVectors(q, focus);
+        const z = rel.dot(back);
+        need = Math.max(need, z + (Math.abs(rel.dot(right)) + pad) / tanH, z + (Math.abs(rel.dot(up)) + pad) / tanV);
+      }
+      this.fitDist = Math.min(9000, need);
     } else this.fitDist = 420;
     this.focus.lerp(focus, 0.08);
     const cam = this.camera;
