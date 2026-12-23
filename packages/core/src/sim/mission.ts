@@ -8,7 +8,7 @@
  *   · 太阳翼展开改变惯量，按角动量守恒重新分配角速度
  */
 import {
-  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU,
+  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON,
 } from '../constants';
 import {
   Quat, Vec3, Mat3, add, addScaled, clamp, cross, dot, norm, scale, sub, unit, neg, mulMV, inv3, DEG, RAD,
@@ -20,15 +20,16 @@ import { atmosphere } from '../env/atmosphere';
 import { sunPosition, moonPosition, illumination } from '../env/ephemeris';
 import { magneticFieldEci } from '../env/magnetic';
 import { elementsToRv, rvToElements, timeToTrueAnomaly } from '../orbit/elements';
+import { planLunarTransfer, planEscape, lunarCorrection, PLANETS, type PlanetId } from '../orbit/transfer';
 import { LauncherSpec, buildLauncherSpec, dragCoefficient, LAUNCH_SITES, FUELS } from '../vehicle/launcher';
 import { massProperties, wheelAxes, facets, SatelliteConfig } from '../vehicle/spacecraft';
 import { ClosedLoopGuidance, BurnSegment, launchAzimuth, insertionTarget } from '../vehicle/guidance';
 import {
-  AdcsSettings, AttitudeController, defaultAdcsSettings, referenceAttitude, allocateWheels, desatDipole, bdotDipole, ATT_MODE_NAMES, AttMode,
+  AdcsSettings, AttitudeController, defaultAdcsSettings, referenceAttitude, allocateWheels, desatDipole, bdotDipole, ATT_MODE_NAMES, AttMode, cmgMomentum, cmgSteer,
 } from '../attitude/adcs';
 import { gravityGradientTorque, aeroForceTorque, srpForceTorque, magneticTorque } from '../attitude/disturbance';
 import { Mekf, GyroModel } from '../attitude/estimation';
-import type {
+import type { CompanionSpec, TransferKind,
   MissionConfig, Phase, SimEvent, EventLevel, EventDomain, Telemetry, RocketSnap, SatSnap, DebrisSnap, StationSnap, ManeuverPlan, ManeuverRequest, Command, VehicleGeometry,
 } from './types';
 
@@ -44,10 +45,10 @@ const EL_MASK = 5 * DEG;
 /** 双头星敏感器光轴（本体系）：偏天顶安装、方位相差 180°，对日 / 对地模式下至少一头避开太阳与地球杂光 */
 export const STAR_TRACKER_BORES: Vec3[] = [unit([-0.5, 0.6, -0.62]), unit([0.5, -0.6, -0.62])];
 
-type GuidMode = 'HOLD' | 'VERTICAL' | 'PITCHOVER' | 'GRAVITY_TURN' | 'CLOSED_LOOP' | 'TERMINAL' | 'COAST' | 'APOGEE_COAST' | 'CIRCULARIZE' | 'ORIENT' | 'PASSIVE';
+type GuidMode = 'HOLD' | 'VERTICAL' | 'PITCHOVER' | 'GRAVITY_TURN' | 'CLOSED_LOOP' | 'TERMINAL' | 'COAST' | 'APOGEE_COAST' | 'CIRCULARIZE' | 'ORIENT' | 'PASSIVE' | 'PARKING_COAST' | 'TRANSFER_BURN';
 const GUID_NAMES: Record<GuidMode, string> = {
   HOLD: '发射台保持', VERTICAL: '垂直上升', PITCHOVER: '程序转弯', GRAVITY_TURN: '重力转弯（零攻角）', CLOSED_LOOP: '闭环迭代制导',
-  TERMINAL: '末段制导', COAST: '滑行', APOGEE_COAST: '滑行至远地点', CIRCULARIZE: '远地点圆化', ORIENT: '分离姿态调整', PASSIVE: '无控',
+  TERMINAL: '末段制导', COAST: '滑行', APOGEE_COAST: '滑行至远地点', CIRCULARIZE: '远地点圆化', ORIENT: '分离姿态调整', PASSIVE: '无控', PARKING_COAST: '停泊轨道滑行', TRANSFER_BURN: '转移点火',
 };
 
 interface Rocket {
@@ -81,7 +82,11 @@ interface Sat {
   soc: number; pGen: number; pLoad: number; illum: number; stAvail: boolean; bPrev: Vec3 | null;
   sepT: number; seqTimer: number; burning: boolean; burnId: number; dvBurn: number; thrustDir: Vec3 | null; prevMode: AttMode;
   extTorque: Vec3; extTorqueUntil: number; lowSocWarned: boolean;
+  reentry?: { t0: number; peakHeat: number; peakG: number; heat: number; decel: number; wings?: boolean };
   rcsOn: boolean; tauRcs: Vec3; stHeads: boolean[];
+  /** 控制力矩陀螺：框架角、框架角速度、奇异度量、本步输出力矩 */
+  cmg: { delta: number[]; ddot: number[]; sing: number; sat: boolean; tau: Vec3; h0: number };
+  nutation: number;
 }
 
 export interface AscentPlan {
@@ -126,6 +131,10 @@ export class MissionSim {
   private orbitAchievedT = -1;
   private ascentLog: AscentPlan['profile'] = [];
   /** 手动驾驶状态：上升段控制推力矢量与油门，在轨控制姿态力矩与主发动机。 */
+  /** 转移任务状态 */
+  xfer: { kind: TransferKind; stage: 'parking' | 'burn' | 'cruise' | 'done'; tIgn: number; tArr: number; energy: number; miss: number | null; minMoon: number; prevMoon: number; flags: Set<string> } | null = null;
+  /** 卫星再入解体或箭体坠毁的结局记录，供界面弹窗总结。 */
+  breakup: Telemetry['breakup'] = null;
   pilot = { on: false, input: [0, 0, 0] as Vec3, throttle: 1, dir: null as Vec3 | null, satBurn: false };
 
   constructor(cfg: MissionConfig, opts: { headless?: boolean } = {}) {
@@ -138,7 +147,10 @@ export class MissionSim {
     this.t = -cfg.countdown;
     this.satMass = cfg.satellite.dryMass + cfg.satellite.propellant;
     this.propCap = this.spec.stages.map((s) => s.propellant);
-    const tgt = { name: cfg.target.name, perigeeAlt: cfg.target.perigeeAlt * 1000, apogeeAlt: cfg.target.apogeeAlt * 1000, inc: cfg.target.inc * DEG };
+    // 转移任务先入圆停泊轨道。
+    const parkAlt = cfg.target.transfer ? cfg.target.perigeeAlt : cfg.target.apogeeAlt;
+    const tgt = { name: cfg.target.name, perigeeAlt: cfg.target.perigeeAlt * 1000, apogeeAlt: parkAlt * 1000, inc: cfg.target.inc * DEG };
+    if (cfg.target.transfer) this.xfer = { kind: cfg.target.transfer, stage: 'parking', tIgn: Infinity, tArr: 0, energy: 0, miss: null, minMoon: Infinity, prevMoon: Infinity, flags: new Set() };
     this.ins = insertionTarget(tgt);
     const lat = this.site.lat * DEG;
     const la = launchAzimuth(lat, tgt.inc, this.ins.vIns);
@@ -213,7 +225,14 @@ export class MissionSim {
         if (this.sat) {
           const st = this.sat.settings;
           const prevMode = st.mode;
+          const prevAct = st.actuator;
           Object.assign(st, c.settings);
+          if (!['RW', 'CMG'].includes(st.actuator)) st.actuator = 'RW';
+          st.spin = { rate: clamp(Number(st.spin?.rate) || 0, 0, 3), nutDamp: st.spin?.nutDamp !== false };
+          if (st.actuator !== prevAct) {
+            this.sat.ctrl.reset();
+            this.log('info', 'attitude', 'act', st.actuator === 'CMG' ? '执行机构切换为控制力矩陀螺（4 × SGCMG 金字塔构型，奇异鲁棒操纵律）' : '执行机构切换为反作用飞轮');
+          }
           if (c.settings.mode && c.settings.mode !== prevMode) {
             st.autoSequence = c.settings.autoSequence ?? false;
             this.sat.ctrl.reset();
@@ -247,11 +266,23 @@ export class MissionSim {
       case 'deploy':
         if (this.sat && this.sat.deploy < 1 && !this.sat.deploying) this.startDeploy();
         break;
+      case 'kick':
+        if (this.sat) {
+          // 随机角速度脉冲：模拟碎片撞击或推力器误喷
+          const mag = (c.degPerSec ?? 1 + this.rng.next() * 2) * DEG;
+          const dir = unit(this.rng.gauss3(1));
+          this.sat.w = add(this.sat.w, scale(dir, mag));
+          this.log('warn', 'attitude', 'kick', `随机扰动脉冲：角速度增量 ${(mag * RAD).toFixed(2)}°/s，绕本体 [${dir.map((x) => x.toFixed(2)).join(', ')}]`);
+        }
+        break;
       case 'pilot':
         this.pilotCommand(c);
         break;
       case 'inject':
         this.injectOrbit(c);
+        break;
+      case 'companions':
+        this.setCompanions(c.list);
         break;
     }
   }
@@ -307,6 +338,52 @@ export class MissionSim {
       if (this.phase === 'COAST' && R.payload) this.phase = 'ASCENT';
       this.log('major', 'launch', 'pilot', `T+${this.t.toFixed(1)} s ${st.name}手动再点火（剩余 ${Math.max(0, R.restartsLeft)} 次）`);
     } else this.log('warn', 'launch', 'pilot', R.prop[R.stage] > 1 ? `${st.name}再启动次数已用完` : `${st.name}推进剂耗尽`);
+  }
+
+  companions: { name: string; r: Vec3; v: Vec3 }[] = [];
+
+  private setCompanions(list: CompanionSpec[]) {
+    const f = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? clamp(v, lo, hi) : d);
+    this.companions = (Array.isArray(list) ? list : []).slice(0, 6).map((x, i) => {
+      const hp = f(x.hp, 160, 400000, 500),
+        ha = Math.max(hp, f(x.ha, 160, 400000, hp));
+      const a = R_EARTH + ((hp + ha) / 2) * 1000;
+      const e = ((ha - hp) * 1000) / (2 * R_EARTH + (hp + ha) * 1000);
+      const { r, v } = elementsToRv(a, e, f(x.inc, 0, 180, 45) * DEG, f(x.raan, -360, 360, 0) * DEG, f(x.argp, -360, 360, 0) * DEG, f(x.nu, -360, 360, 0) * DEG);
+      return { name: String(x.name ?? '').slice(0, 16) || `伴星 ${i + 1}`, r, v };
+    });
+    this.log('info', 'orbit', 'comp', this.companions.length ? `伴星更新：${this.companions.map((c) => c.name).join('、')}` : '伴星已清空');
+  }
+
+  /** 伴星按 J2 引力与大气阻力外推（面质比取典型小卫星）。 */
+  private companionStep(dt: number) {
+    const env = this.cfg.env;
+    const acc = (r: Vec3, v: Vec3): Vec3 => {
+      const g = gravityAccel(r, { j2: env.j2, j3j4: env.j3j4 });
+      const alt = norm(r) - R_EARTH;
+      if (env.drag && alt < 600e3) {
+        const a = atmosphere(alt, env.densityScale);
+        const vr = airRelativeVelocity(r, v);
+        const k = -0.5 * a.rho * norm(vr) * 2.2 * 0.01;
+        return [g[0] + k * vr[0], g[1] + k * vr[1], g[2] + k * vr[2]];
+      }
+      return g;
+    };
+    for (const c of this.companions) {
+      let left = dt;
+      while (left > 1e-9) {
+        const h = Math.min(10, left);
+        const s = rk4Trans(c.r, c.v, h, acc);
+        c.r = s.r;
+        c.v = s.v;
+        left -= h;
+      }
+    }
+    this.companions = this.companions.filter((c) => {
+      if (norm(c.r) - R_EARTH > 100e3) return true;
+      this.log('warn', 'orbit', 'comp-reentry', `${c.name}轨道衰减再入大气层`);
+      return false;
+    });
   }
 
   /** 直接入轨：跳过上升段，在 T+0 把星箭组合体放到指定轨道并立即分离。 */
@@ -382,7 +459,15 @@ export class MissionSim {
     if (this.sat?.burning || this.rocket.engineOn) dt = Math.min(dt, 0.1);
     if (this.sat?.rcsOn || this.sat?.deploying) dt = Math.min(dt, 0.1);
     if (this.sat && this.sat.settings.mode === 'DETUMBLE') dt = Math.min(dt, 0.25);
+    if (this.sat?.reentry) dt = Math.min(dt, 0.2);
+    if (this.sat && (this.sat.settings.mode === 'SPIN' || (this.sat.settings.actuator === 'CMG' && this.sat.attErrAngle > 0.5 * DEG))) dt = Math.min(dt, 0.1);
     if (this.sat && this.sat.settings.mode !== 'DETUMBLE' && this.sat.attErrAngle > 5 * DEG) dt = Math.min(dt, 0.5);
+    // 地月 / 逃逸巡航段远离地球，引力梯度弱，放宽步长以支持数天量级的时间加速。
+    if (this.xfer && this.xfer.stage === 'cruise' || this.xfer?.stage === 'done') {
+      const r = norm(this.sat ? this.sat.r : this.rocket.r);
+      const quiet = !this.rocket.engineOn && !this.sat?.burning && !this.sat?.rcsOn && !this.sat?.deploying && (this.sat?.attErrAngle ?? 0) < 2 * DEG;
+      if (quiet && r > 3e7 && warp > 40) dt = Math.min(4, r / 2e7);
+    }
     return dt;
   }
 
@@ -416,6 +501,8 @@ export class MissionSim {
     if (this.phase === 'ASCENT' || this.phase === 'COAST') this.rocketStep(dt);
     if (hadSatellite) this.satStep(dt);
     this.debrisStep(dt, debrisCount);
+    if (this.companions.length) this.companionStep(dt);
+    if (this.xfer && !this.headless) this.transferWatch();
     this.t += dt;
     if (!this.headless) this.stationStep();
   }
@@ -729,6 +816,30 @@ export class MissionSim {
       case 'ORIENT': {
         return unit(R.v);
       }
+      case 'PARKING_COAST': {
+        const X = this.xfer!;
+        const st = this.spec.stages[R.stage];
+        if (t >= X.tIgn && !R.engineOn && R.restartsLeft > 0 && R.prop[R.stage] > 1) {
+          R.guid = 'TRANSFER_BURN';
+          R.engineOn = true;
+          R.engineStartT = t;
+          R.restartsLeft--;
+          R.burnNo++;
+          X.stage = 'burn';
+          this.phase = 'ASCENT';
+          this.log('major', 'launch', 'burn2', X.kind === 'moon' ? `${st.name}二次点火：地月转移（TLI）` : `${st.name}二次点火：近地点逃逸加速`);
+        }
+        return unit(R.v);
+      }
+      case 'TRANSFER_BURN': {
+        const X = this.xfer!;
+        const E = 0.5 * dot(R.v, R.v) - MU_EARTH / norm(R.r);
+        if (R.engineOn && E >= X.energy) {
+          this.cutoff('transfer');
+          return xNow;
+        }
+        return unit(R.v);
+      }
       default:
         return xNow;
     }
@@ -738,10 +849,11 @@ export class MissionSim {
     return this.spec.stages.length - 1;
   }
 
-  private cutoff(reason: 'insertion' | 'circularized' | 'depletion') {
+  private cutoff(reason: 'insertion' | 'circularized' | 'depletion' | 'transfer') {
     const R = this.rocket;
     R.engineOn = false;
     R.throttle = 0;
+    if (reason === 'transfer') return this.transferCutoff();
     const st = this.spec.stages[R.stage];
     const el = rvToElements(R.r, R.v);
     if (reason === 'insertion') {
@@ -761,6 +873,7 @@ export class MissionSim {
   private orbitAchieved() {
     const R = this.rocket;
     const el = rvToElements(R.r, R.v);
+    if (this.xfer && this.xfer.stage === 'parking' && !this.headless) return this.planTransfer(el);
     R.guid = 'ORIENT';
     this.phase = 'COAST';
     this.orbitAchievedT = this.t;
@@ -774,6 +887,144 @@ export class MissionSim {
       this.log('warn', 'launch', 'orbit', `近地点偏低 ${(el.hp / 1000).toFixed(1)} km`);
     }
     if (this.headless) return;
+  }
+
+  /** 停泊轨道入轨后规划二次点火：地月转移（TLI）或近地点逃逸。 */
+  private planTransfer(el: ReturnType<typeof rvToElements>) {
+    const R = this.rocket;
+    const X = this.xfer!;
+    const st = this.spec.stages[R.stage];
+    R.guid = 'PARKING_COAST';
+    this.phase = 'COAST';
+    const m = this.rocketMass();
+    const dvAvail = st.ispVac * G0 * Math.log(m / Math.max(1, m - R.prop[R.stage]));
+    const burnFor = (dv: number) => (m * (1 - Math.exp(-dv / (st.ispVac * G0)))) / st.mdot;
+    let dvNeed = 0;
+    if (X.kind === 'moon') {
+      const p = planLunarTransfer(R.r, R.v, this.t, this.jd, burnFor(3150));
+      X.tIgn = p.tIgn;
+      X.tArr = p.tArr;
+      X.energy = p.targetEnergy;
+      X.miss = p.missKm;
+      dvNeed = p.dv;
+      this.log('major', 'launch', 'parking', `进入停泊轨道 ${fmtOrbit(el)}，滑行 ${((p.tIgn - this.t) / 60).toFixed(1)} min 后 TLI 点火（Δv ≈ ${p.dv.toFixed(0)} m/s，预计 ${((p.tArr - p.tIgn) / 86400).toFixed(2)} 天后抵达，${lunarText(p.betaDeg, p.missKm)}）`);
+    } else {
+      const vInf = (this.cfg.target.vInfKmS ?? 3) * 1000;
+      const outward = !['mercury', 'venus'].includes(X.kind);
+      const p = planEscape(R.r, R.v, this.t, this.jd, vInf, outward, burnFor(3600));
+      X.tIgn = p.tIgn;
+      X.energy = p.targetEnergy;
+      dvNeed = p.dv;
+      this.log('major', 'launch', 'parking', `进入停泊轨道 ${fmtOrbit(el)}，滑行 ${((p.tIgn - this.t) / 60).toFixed(1)} min 后近地点逃逸点火（v∞ ${(vInf / 1000).toFixed(2)} km/s，Δv ≈ ${p.dv.toFixed(0)} m/s，渐近线偏差 ${p.alignDeg.toFixed(1)}°，出面 ${p.outOfPlaneDeg.toFixed(1)}°）`);
+    }
+    if (dvAvail < dvNeed) this.log('warn', 'launch', 'xfer-dv', `末级剩余 Δv 约 ${dvAvail.toFixed(0)} m/s，低于所需 ${dvNeed.toFixed(0)} m/s，转移轨道将达不到目标`);
+    if (R.restartsLeft <= 0) this.log('warn', 'launch', 'xfer-restart', `${st.name}已无再启动次数，无法执行二次点火`);
+  }
+
+  /** 地月转移中途修正：卫星推进系统执行脉冲修正，推进剂按火箭方程扣除。 */
+  private tcm(name: string) {
+    const X = this.xfer!;
+    const S = this.sat!;
+    X.flags.add(name === 'TCM-1' ? 'tcm1' : 'tcm2');
+    const res = lunarCorrection(S.r, S.v, this.jd);
+    const sc = this.cfg.satellite;
+    let dv = res.dv;
+    let mag = norm(dv);
+    const m0 = sc.dryMass + S.prop;
+    const dvMax = sc.engine.isp * G0 * Math.log(m0 / sc.dryMass);
+    if (mag > dvMax) (dv = scale(dv, dvMax / mag)), (mag = dvMax);
+    if (mag < 0.05) return this.log('info', 'orbit', 'tcm', `${name}：弹道已满足要求，取消修正（预测近月高度 ${((res.before - R_MOON) / 1000).toFixed(0)} km）`);
+    S.v = add(S.v, dv);
+    S.prop = Math.max(0, S.prop - m0 * (1 - Math.exp(-mag / (sc.engine.isp * G0))));
+    X.tArr = this.t + res.tArr;
+    X.miss = res.after / 1000;
+    this.log('major', 'orbit', 'tcm', `${name} 中途修正 Δv ${mag.toFixed(2)} m/s：预测近月距离 ${(res.before / 1000).toFixed(0)} → ${(res.after / 1000).toFixed(0)} km（近月高度 ${((res.after - R_MOON) / 1000).toFixed(0)} km）`);
+  }
+
+  private transferSnap(): Telemetry['transfer'] {
+    const X = this.xfer;
+    if (!X) return null;
+    const r = this.sat ? this.sat.r : this.rocket.r;
+    const moonKm = X.kind === 'moon' && X.stage !== 'parking' ? norm(sub(r, this.sunCache.moon)) / 1000 : null;
+    const el = rvToElements(r, this.sat ? this.sat.v : this.rocket.v);
+    const text =
+      X.stage === 'parking'
+        ? Number.isFinite(X.tIgn) ? `停泊轨道滑行，T+${X.tIgn.toFixed(0)} s ${X.kind === 'moon' ? 'TLI' : '逃逸'}点火` : '上升段 · 入轨后进入停泊轨道'
+        : X.stage === 'burn'
+          ? X.kind === 'moon' ? 'TLI 点火中' : '逃逸点火中'
+          : X.kind === 'moon'
+            ? `${X.stage === 'done' ? '飞越月球后' : '地月转移飞行'}，距月心 ${moonKm?.toFixed(0)} km`
+            : `逃逸飞行，地心距离 ${(norm(r) / 1e3).toFixed(0)} km`;
+    return {
+      kind: X.kind, stage: X.stage, tIgn: Number.isFinite(X.tIgn) ? X.tIgn : -1, tArr: X.tArr, moonKm, minMoonKm: Number.isFinite(X.minMoon) ? X.minMoon : null,
+      predictedMissKm: X.miss, c3: el.e >= 1 ? (2 * el.energy) / 1e6 : null, text,
+    };
+  }
+
+  private transferCutoff() {
+    const R = this.rocket;
+    const X = this.xfer!;
+    const st = this.spec.stages[R.stage];
+    const el = rvToElements(R.r, R.v);
+    X.stage = 'cruise';
+    R.guid = 'ORIENT';
+    this.phase = 'COAST';
+    this.orbitAchievedT = this.t;
+    if (X.kind === 'moon') {
+      const p = planLunarTransfer(R.r, R.v, this.t, this.jd, 0);
+      void p;
+      const arr = new Date(this.cfg.launchEpochMs + X.tArr * 1000).toISOString().slice(0, 16).replace('T', ' ');
+      this.log('success', 'launch', 'orbit', `${st.name}关机，进入地月转移轨道：近地点 ${(el.hp / 1000).toFixed(0)} km · 远地点 ${(el.ha / 1000).toFixed(0)} km，预计 ${arr} UTC 抵达月球附近`);
+      this.result = { status: 'success', text: `成功进入地月转移轨道，远地点 ${(el.ha / 1000).toFixed(0)} km，预计 ${arr} UTC 抵达月球附近` };
+    } else {
+      const c3 = (2 * el.energy) / 1e6;
+      this.log('success', 'launch', 'orbit', `${st.name}关机，进入逃逸双曲线：C3 = ${c3.toFixed(2)} km²/s²，e = ${el.e.toFixed(3)}`);
+      this.result = { status: 'success', text: `成功进入逃逸轨道：C3 = ${c3.toFixed(2)} km²/s²，飞往${PLANETS[X.kind as PlanetId].name}` };
+    }
+  }
+
+  /** 转移飞行监视：月球交会、最近点、撞击，或飞出地球影响球。 */
+  private transferWatch() {
+    const X = this.xfer;
+    if (!X || (X.stage !== 'cruise' && X.stage !== 'done')) return;
+    const r = this.sat ? this.sat.r : this.rocket.r;
+    if (X.kind === 'moon' && X.stage === 'cruise' && this.sat && !this.sat.burning) {
+      if (!X.flags.has('tcm1') && this.t > this.orbitAchievedT + 3 * 3600) this.tcm('TCM-1');
+      else if (X.flags.has('tcm1') && !X.flags.has('tcm2') && this.t > X.tArr - 20 * 3600) this.tcm('TCM-2');
+    }
+    if (X.kind === 'moon') {
+      const d = norm(sub(r, moonPosition(this.jd))) / 1000;
+      if (d < X.minMoon) X.minMoon = d;
+      if (d < 66100 && !X.flags.has('soi')) {
+        X.flags.add('soi');
+        this.log('success', 'orbit', 'lunar', `月球交会！航天器距月心 ${d.toFixed(0)} km，进入月球引力影响范围`);
+        this.result = { status: 'success', text: `地月转移成功：距月心 ${d.toFixed(0)} km，正在接近月球` };
+      }
+      if (d < R_MOON / 1000 && !X.flags.has('impact')) {
+        X.flags.add('impact');
+        this.log('fail', 'orbit', 'lunar-impact', '航天器撞击月面');
+        this.result = { status: 'failed', text: '航天器撞击月球表面' };
+        if (this.sat) this.sat = null;
+        this.phase = 'FAILED';
+      }
+      if (d > X.minMoon + 20 + X.minMoon * 0.002 && X.prevMoon < 400000 && !X.flags.has('closest') && X.minMoon < 200000 && this.t > X.tArr - 2 * 86400) {
+        X.flags.add('closest');
+        X.stage = 'done';
+        const alt = X.minMoon - R_MOON / 1000;
+        this.log(X.minMoon < 66100 ? 'success' : 'warn', 'orbit', 'lunar-min', `月球最近点：距月心 ${X.minMoon.toFixed(0)} km（近月高度 ${alt.toFixed(0)} km）`);
+        if (X.minMoon < 66100) this.result = { status: 'success', text: `地月转移与月球交会成功：近月高度 ${alt.toFixed(0)} km` };
+        else this.result = { status: 'partial', text: `未进入月球影响球，最近距月心 ${X.minMoon.toFixed(0)} km` };
+      }
+      X.prevMoon = d;
+    } else {
+      const dist = norm(r) / 1000;
+      if (dist > 925000 && !X.flags.has('soi')) {
+        X.flags.add('soi');
+        X.stage = 'done';
+        this.log('success', 'orbit', 'escape', `飞出地球引力影响范围（${(dist / 1e4).toFixed(1)} 万 km），进入日心转移轨道，目标${PLANETS[X.kind as PlanetId].name}`);
+        this.result = { status: 'success', text: `成功逃逸地球，进入飞往${PLANETS[X.kind as PlanetId].name}的日心转移轨道` };
+      }
+    }
   }
 
   private stagingLogic(alt: number) {
@@ -897,7 +1148,10 @@ export class MissionSim {
     const R = this.rocket;
     if (!R.liftoff) return;
     const g = eciToGeodetic(R.r, this.theta());
-    if (g.alt < -1 && dot(R.v, R.r) < 0) this.fail(`箭体坠地（${(g.lat * RAD).toFixed(2)}°, ${(g.lon * RAD).toFixed(2)}°）`);
+    if (g.alt < -1 && dot(R.v, R.r) < 0) {
+      this.breakup = { kind: 'rocket', t: this.t, lat: g.lat * RAD, lon: g.lon * RAD, alt: 0, peakHeat: 0, peakG: R.maxQ / 1000, duration: this.t, speed: norm(airRelativeVelocity(R.r, R.v)) };
+      this.fail(`箭体坠地（${(g.lat * RAD).toFixed(2)}°, ${(g.lon * RAD).toFixed(2)}°，触地速度 ${norm(airRelativeVelocity(R.r, R.v)).toFixed(0)} m/s）`);
+    }
   }
 
   private fail(reason: string) {
@@ -934,6 +1188,7 @@ export class MissionSim {
       soc: 0.92, pGen: 0, pLoad: 0, illum: 1, stAvail: false, bPrev: null,
       sepT: this.t, seqTimer: 0, burning: false, burnId: 0, dvBurn: 0, thrustDir: null, prevMode: 'NADIR',
       extTorque: [0, 0, 0], extTorqueUntil: -1, lowSocWarned: false, rcsOn: false, tauRcs: [0, 0, 0], stHeads: [false, false],
+      cmg: { delta: [0, 0, 0, 0], ddot: [0, 0, 0, 0], sing: 1, sat: false, tau: [0, 0, 0], h0: Math.max(1, 1.6 * sc.rw.hMax) }, nutation: 0,
     };
     this.rocket.guid = 'PASSIVE';
     this.rocket.w = this.rng.gauss3(0.3 * DEG);
@@ -1051,6 +1306,17 @@ export class MissionSim {
     let tauRcs: Vec3 = [0, 0, 0];
     let rcsOn = false;
     const rcsMax = sc.rcs.thrust * sc.rcs.arm * 2;
+    // CMG 角动量参与陀螺耦合与卸载；本步默认框架不动。
+    const C = S.cmg;
+    const hCmg = cmgMomentum(C.delta, C.h0);
+    const hAct = add(hWheel, hCmg);
+    C.ddot = [0, 0, 0, 0];
+    C.tau = [0, 0, 0];
+    {
+      const Hb = add(mulMV(I, S.w), hAct);
+      const hn = norm(Hb);
+      S.nutation = hn > 1e-9 ? Math.acos(Math.min(1, Math.abs(Hb[2]) / hn)) : 0;
+    }
     if (this.pilot.on) {
       // 手动姿态：杆量按飞轮力矩上限施加，松杆时飞轮做速率阻尼保持当前姿态。
       // 杆量 [俯仰, 偏航, 滚转] 对应本体 [Y, Z, X] 轴；点火期间由推力器承担，以压住发动机偏心力矩。
@@ -1075,6 +1341,57 @@ export class MissionSim {
       if (hn > 0.15 * sc.rw.hMax) mCmd = desatDipole(hWheel, bMeas, st.desatGain * (hn > 0.6 * sc.rw.hMax ? 4 : 1), sc.mtq.mMax);
     } else if (st.mode === 'OFF') {
       S.attErrAngle = 0;
+    } else if (st.mode === 'SPIN') {
+      // 自旋稳定：绕最大惯量主轴自旋（带能量耗散时唯一稳定的自旋轴），自旋轴指向轨道法向。
+      // 推力器负责起旋 / 消旋与进动；飞轮做主动章动阻尼（衰减横向角速度）；磁力矩器卸载飞轮。
+      const ax = spinAxisIndex(I);
+      const e: Vec3 = [0, 0, 0];
+      e[ax] = 1;
+      const nOrb = unit(cross(S.r, S.v));
+      const aDes = qRotateInv(qK, nOrb);
+      const Hb = add(mulMV(I, wK), hAct);
+      const Hn = norm(Hb);
+      const hHat = Hn > 1e-9 ? scale(Hb, 1 / Hn) : e;
+      const ws = st.spin.rate;
+      const wAx = wK[ax];
+      const dW = ws - wAx;
+      const tau: Vec3 = [0, 0, 0];
+      const Iax = I[ax * 4];
+      if (Math.abs(dW) > 0.03 * Math.max(ws, 0.02)) tau[ax] = clamp(Iax * 0.08 * dW, -rcsMax, rcsMax);
+      // 进动：自旋建立后，施加垂直于 H 的力矩，使 H 转向轨道法向
+      const ang = Math.acos(clamp(dot(hHat, aDes), -1, 1));
+      if (ws > 0.02 && wAx > 0.5 * ws && ang > 1.5 * DEG) {
+        const perp = sub(aDes, scale(hHat, dot(aDes, hHat)));
+        const pn = norm(perp);
+        if (pn > 1e-9) {
+          const tp = scale(perp, Math.min(rcsMax * 0.5, Hn * 0.01 * Math.min(1, ang / (10 * DEG))) / pn);
+          for (let k = 0; k < 3; k++) tau[k] += tp[k];
+        }
+      }
+      // 主动章动控制：章动角较大时由推力器衰减横向角速度，小章动交给飞轮
+      // 章动角取 ω 与 H 的夹角：纯主轴自旋时二者共线，章动时 ω 绕 H 锥进
+      const wn = norm(wK);
+      const nut = wn > 1e-6 ? Math.acos(clamp(dot(scale(wK, 1 / wn), hHat), -1, 1)) : 0;
+      if (st.spin.nutDamp && nut > 0.3 * DEG) {
+        const wPerp = sub(wK, scale(hHat, dot(wK, hHat)));
+        const td = mulMV(I, wPerp);
+        for (let k = 0; k < 3; k++) tau[k] -= td[k] * 0.15;
+      }
+      if (norm(tau) > 1e-9 && S.prop > 0) {
+        tauRcs = tau.map((x) => clamp(x, -rcsMax, rcsMax)) as Vec3;
+        rcsOn = true;
+      }
+      // 飞轮在自旋模式下缓慢降速至零，避免本体固连的偏置角动量把自旋轴拉离主轴
+      hdot = S.h.map((h) => clamp(-0.02 * h, -sc.rw.tauMax, sc.rw.tauMax));
+      S.nutation = nut;
+      S.qRef = S.q;
+      S.qRefPrev = null;
+      S.attErrAngle = ang;
+      const c3 = cross(hHat, aDes);
+      S.attErr = norm(c3) > 1e-12 ? scale(unit(c3), ang) : [0, 0, 0];
+      S.rateErr = [0, 1, 2].map((k) => (k === ax ? dW : wK[k])) as Vec3;
+      const hn = norm(hWheel);
+      if (hn > 0.15 * sc.rw.hMax) mCmd = desatDipole(hWheel, bMeas, st.desatGain * 2, sc.mtq.mMax);
     } else if (st.mode === 'DETUMBLE') {
       S.qRef = S.q;
       S.attErr = [0, 0, 0];
@@ -1105,8 +1422,15 @@ export class MissionSim {
       S.qRefPrev = qRef;
       S.qRef = qRef;
       // 变轨点火期间由推力器承担姿控（主发动机偏心力矩远超飞轮能力），带宽提升并启用积分
-      const stEff = S.burning ? { ...st, bandwidth: Math.max(st.bandwidth, 0.45), damping: 0.8, law: 'PID' as const } : st;
-      const out = S.ctrl.compute(stEff, I, qK, wK, hWheel, qRef, wRef, dt, S.burning ? rcsMax : sc.rw.tauMax);
+      const useCmg = st.actuator === 'CMG' && !S.burning;
+      const cmgTauMax = C.h0 * 0.8;
+      // CMG 力矩能力约为飞轮的数十倍：允许更快的机动角速度与更高带宽
+      const stEff = S.burning
+        ? { ...st, bandwidth: Math.max(st.bandwidth, 0.45), damping: 0.8, law: 'PID' as const }
+        : useCmg
+          ? { ...st, bandwidth: Math.max(st.bandwidth, 0.3), maxSlewRate: Math.max(st.maxSlewRate, 3 * DEG) }
+          : st;
+      const out = S.ctrl.compute(stEff, I, qK, wK, hAct, qRef, wRef, dt, S.burning ? rcsMax : useCmg ? cmgTauMax : sc.rw.tauMax);
       // 真值误差（显示用）
       const qeT = qMul(qConj(qRef), S.q);
       S.attErrAngle = qAngle(qeT);
@@ -1116,14 +1440,22 @@ export class MissionSim {
       if (S.burning) {
         tauRcs = out.tauCmd.map((x) => clamp(x, -rcsMax, rcsMax)) as Vec3;
         rcsOn = true;
+      } else if (useCmg) {
+        const res = cmgSteer(C.delta, C.h0, out.tauCmd, 1.0, this.t);
+        C.ddot = res.ddot;
+        C.tau = res.tau;
+        C.sing = res.sing;
+        C.sat = res.saturated;
+        S.wheelSat = false;
       } else {
         const al = allocateWheels(S.axes, out.tauCmd, S.h, sc.rw.hMax, sc.rw.tauMax);
         hdot = al.hdot;
         S.wheelSat = al.saturated;
       }
-      // 动量卸载
+      // 动量卸载（CMG 角动量包络约 3.3 h0，超过 40% 开始卸载）
       const hn = norm(hWheel);
-      if (hn > 0.15 * sc.rw.hMax) mCmd = desatDipole(hWheel, bMeas, st.desatGain * (hn > 0.6 * sc.rw.hMax ? 4 : 1), sc.mtq.mMax);
+      if (useCmg && norm(hCmg) > 0.4 * C.h0) mCmd = desatDipole(hAct, bMeas, st.desatGain * 4, sc.mtq.mMax);
+      else if (hn > 0.15 * sc.rw.hMax) mCmd = desatDipole(hWheel, bMeas, st.desatGain * (hn > 0.6 * sc.rw.hMax ? 4 : 1), sc.mtq.mMax);
     }
     S.mtq = mCmd;
     const tauMtq = cross(mCmd, bB);
@@ -1134,7 +1466,7 @@ export class MissionSim {
     for (let i = 0; i < S.axes.length; i++) {
       tauRw[0] -= S.axes[i][0] * hdotTot[i]; tauRw[1] -= S.axes[i][1] * hdotTot[i]; tauRw[2] -= S.axes[i][2] * hdotTot[i];
     }
-    S.tauCtrl = add(add(tauRw, tauMtq), tauRcs);
+    S.tauCtrl = add(add(add(tauRw, tauMtq), tauRcs), C.tau);
     S.rcsOn = rcsOn;
     S.tauRcs = tauRcs;
     const mdotRcs = rcsOn ? (Math.abs(tauRcs[0]) + Math.abs(tauRcs[1]) + Math.abs(tauRcs[2])) / sc.rcs.arm / (sc.rcs.isp * G0) : 0;
@@ -1156,14 +1488,14 @@ export class MissionSim {
     const fNonGravI = qRotate(S.q, fNonGravB);
     // 第三体（步内冻结）
     let a3: Vec3 = [0, 0, 0];
-    if (env.thirdBody) a3 = add(sunThirdBody(S.r, sun), moonThirdBody(S.r, moon));
+    if (env.thirdBody || this.xfer) a3 = add(sunThirdBody(S.r, sun), moonThirdBody(S.r, moon));
     const aExt = add(a3, scale(fNonGravI, 1 / m));
     // ---- RK4（平动 + 转动 + 飞轮）----
     const gopt = { j2: env.j2, j3j4: env.j3j4 };
     const nW = S.h.length;
     const deriv = (r: Vec3, v: Vec3, q: Quat, w: Vec3, h: number[]) => {
       const g = gravityAccel(r, gopt);
-      const hw: Vec3 = [0, 0, 0];
+      const hw: Vec3 = [hCmg[0], hCmg[1], hCmg[2]];
       for (let i = 0; i < nW; i++) {
         hw[0] += S.axes[i][0] * h[i]; hw[1] += S.axes[i][1] * h[i]; hw[2] += S.axes[i][2] * h[i];
       }
@@ -1191,6 +1523,7 @@ export class MissionSim {
     const qn: Quat = [0, 0, 0, 0];
     for (let k = 0; k < 4; k++) qn[k] = S.q[k] + c * (k1.dq[k] + 2 * k2.dq[k] + 2 * k3.dq[k] + k4.dq[k]);
     S.q = qNormalize(qn);
+    if (C.ddot.some((x) => x !== 0)) C.delta = C.delta.map((d, i) => d + C.ddot[i] * dt);
     for (let i = 0; i < nW; i++) S.h[i] = clamp(S.h[i] + c * (k1.dh[i] + 2 * k2.dh[i] + 2 * k3.dh[i] + k4.dh[i]), -sc.rw.hMax * 1.02, sc.rw.hMax * 1.02);
     if (S.mekf) S.mekf.propagate(wMeas, dt);
     if (mdotRcs > 0) S.prop = Math.max(0, S.prop - mdotRcs * dt);
@@ -1202,7 +1535,7 @@ export class MissionSim {
 
     // ---- 太阳翼驱动（SADA）----
     let sadaCmd = 0;
-    if (S.deploy >= 1 && st.mode !== 'SUN' && st.mode !== 'DETUMBLE') sadaCmd = Math.atan2(-sunB[0], -sunB[2]);
+    if (S.deploy >= 1 && st.mode !== 'SUN' && st.mode !== 'DETUMBLE' && st.mode !== 'SPIN') sadaCmd = Math.atan2(-sunB[0], -sunB[2]);
     const dS = Math.atan2(Math.sin(sadaCmd - S.sada), Math.cos(sadaCmd - S.sada));
     S.sada += clamp(dS, -1.5 * DEG * dt, 1.5 * DEG * dt);
 
@@ -1220,9 +1553,36 @@ export class MissionSim {
       S.lowSocWarned = true;
       this.log('warn', 'power', 'soc', `蓄电池电量低（${(S.soc * 100).toFixed(0)}%）`);
     } else if (S.soc > 0.4) S.lowSocWarned = false;
-    if (alt < 120e3) {
-      this.log('fail', 'orbit', 'reentry', '卫星再入大气层');
-      this.result = { status: 'failed', text: '卫星轨道衰减再入' };
+    this.reentryStep(S, alt, atm.rho, m);
+  }
+
+  /** 再入：120 km 以下记录气动加热与过载，约 78 km 结构解体。 */
+  private reentryStep(S: Sat, alt: number, rho: number, mass: number) {
+    if (alt > 120e3 && !S.reentry) return;
+    const vRel = norm(airRelativeVelocity(S.r, S.v));
+    // Sutton–Graves 驻点热流，等效鼻锥半径 1 m。
+    const heat = 1.7415e-4 * Math.sqrt(rho / 1.0) * vRel ** 3;
+    const decel = S.fDrag / mass / G0;
+    const geo = eciToGeodetic(S.r, this.theta());
+    if (!S.reentry) {
+      S.reentry = { t0: this.t, peakHeat: 0, peakG: 0, heat: 0, decel: 0 };
+      this.log('warn', 'orbit', 'reentry', `卫星进入稠密大气（高度 ${(alt / 1000).toFixed(0)} km，速度 ${(vRel / 1000).toFixed(2)} km/s），开始再入加热`);
+    }
+    const R = S.reentry;
+    R.heat = heat;
+    R.decel = decel;
+    R.peakHeat = Math.max(R.peakHeat, heat);
+    R.peakG = Math.max(R.peakG, decel);
+    if (S.deploy > 0.5 && !R.wings && (R.peakHeat > 50e3 || alt < 95e3)) {
+      R.wings = true;
+      this.log('warn', 'orbit', 'reentry-wings', `太阳翼在 ${(alt / 1000).toFixed(0)} km 高度烧蚀脱落`);
+    }
+    if (alt < 78e3) {
+      const where = `${(geo.lat * RAD).toFixed(2)}°, ${(geo.lon * RAD).toFixed(2)}°`;
+      const text = `卫星再入解体：${where}，高度 ${(alt / 1000).toFixed(0)} km，峰值热流 ${(R.peakHeat / 1e3).toFixed(0)} kW/m²，最大过载 ${R.peakG.toFixed(1)} g，历时 ${(this.t - R.t0).toFixed(0)} s`;
+      this.log('fail', 'orbit', 'breakup', text);
+      this.result = { status: 'failed', text };
+      this.breakup = { kind: 'satellite', t: this.t, lat: geo.lat * RAD, lon: geo.lon * RAD, alt: alt / 1000, peakHeat: R.peakHeat / 1e3, peakG: R.peakG, duration: this.t - R.t0 };
       this.sat = null;
       this.phase = 'FAILED';
     }
@@ -1480,7 +1840,9 @@ export class MissionSim {
   /* ================= 星历缓存 ================= */
 
   private updateEphemeris() {
-    if (Math.abs(this.t - this.sunCache.t) < 30) return;
+    // 远离地球（地月转移）时月球位置需要更频繁更新。
+    const far = this.xfer && this.xfer.stage !== 'parking' ? 2 : 30;
+    if (Math.abs(this.t - this.sunCache.t) < far) return;
     this.sunCache = { t: this.t, sun: sunPosition(this.jd), moon: moonPosition(this.jd) };
   }
 
@@ -1556,14 +1918,22 @@ export class MissionSim {
         biasEst: S.mekf ? (S.mekf.b.map((x) => x * RAD * 3600) as Vec3) : [0, 0, 0],
         biasTrue: S.gyro.bias.map((x) => x * RAD * 3600) as Vec3,
         mode: S.settings.mode, law: S.settings.law, autoSeq: S.settings.autoSequence,
+        cmg: S.settings.actuator === 'CMG' || S.cmg.delta.some((d) => d !== 0)
+          ? { gimbal: S.cmg.delta.map((d) => ((((d * RAD + 180) % 360) + 360) % 360) - 180), rate: S.cmg.ddot.map((d) => d * RAD), sing: S.cmg.sing, saturated: S.cmg.sat, h: norm(cmgMomentum(S.cmg.delta, S.cmg.h0)), h0: S.cmg.h0 }
+          : null,
+        spinRpm: (S.w[spinAxisIndex(massProperties(sc, S.prop, S.deploy).I)] * 60) / (2 * Math.PI),
+        nutation: S.nutation * RAD,
+        actuator: S.settings.actuator,
+        spinSet: { rate: (S.settings.spin.rate * 60) / (2 * Math.PI), nutDamp: S.settings.spin.nutDamp },
         wheelH: [...S.h], wheelRpm: S.h.map((h) => ((h / sc.rw.J) * 60) / (2 * Math.PI)), wheelSat: S.wheelSat, hTotal: norm(hW),
         mtq: S.mtq, rcsOn: S.rcsOn, tauRcs: S.tauRcs, tauCtrl: scale(S.tauCtrl, 1000), tauGG: scale(S.tauGG, 1e6), tauAero: scale(S.tauAero, 1e6), tauSrp: scale(S.tauSrp, 1e6), tauMag: scale(S.tauMag, 1e6),
         fDrag: S.fDrag * 1000, fSrp: S.fSrp * 1000,
         mass: massProperties(sc, S.prop, S.deploy).mass, prop: S.prop, deploy: S.deploy, sada: S.sada * RAD,
         power: { gen: S.pGen, load: S.pLoad, soc: S.soc }, illum: S.illum, starTracker: S.stAvail, stHeads: S.stHeads, estimatorReady: !!S.mekf,
         burning: S.burning, dvDelivered: S.dvBurn,
+        reentry: S.reentry ? { heat: S.reentry.heat / 1e3, decel: S.reentry.decel, wings: !!S.reentry.wings } : null,
         lat: g.lat * RAD, lon: g.lon * RAD, alt: g.alt, speed: norm(S.v),
-        el: { a: el.a, e: el.e, i: el.i * RAD, raan: el.raan * RAD, argp: el.argp * RAD, nu: el.nu * RAD, hp: el.hp, ha: el.ha, period: el.period, argLat: el.argLat * RAD },
+        el: { a: el.a, e: el.e, i: el.i * RAD, raan: el.raan * RAD, argp: el.argp * RAD, nu: el.nu * RAD, hp: el.hp, ha: Number.isFinite(el.ha) ? el.ha : -1, period: Number.isFinite(el.period) ? el.period : 0, argLat: el.argLat * RAD },
         sunBody: qRotateInv(S.q, unit(sunRel)), nadirBody: qRotateInv(S.q, unit(neg(S.r))), bBody: scale(qRotateInv(S.q, magneticFieldEci(S.r, th)), 1e9),
         targetBody: S.settings.mode === 'TARGET' ? qRotateInv(S.q, unit(sub(tgtE, S.r))) : null,
         thrustBody: S.thrustDir ? qRotateInv(S.q, S.thrustDir) : null,
@@ -1576,6 +1946,16 @@ export class MissionSim {
       t: this.t, utcMs: this.utcMs, phase: this.phase, gmst: th, sunEci: unit(this.sunCache.sun), moonEci: this.sunCache.moon,
       rocket, sat, debris, stations, maneuvers: this.maneuvers.slice(-12), stepDt: this.stepDt, result: this.result,
       pilot: { on: this.pilot.on, input: this.pilot.input, throttle: this.pilot.throttle },
+      breakup: this.breakup,
+      transfer: this.transferSnap(),
+      companions: this.companions.map((c) => {
+        const g = eciToGeodetic(c.r, th);
+        const el = rvToElements(c.r, c.v);
+        return {
+          name: c.name, r: c.r, v: c.v, lat: g.lat * RAD, lon: g.lon * RAD, alt: g.alt / 1000, hp: el.hp / 1000, ha: el.ha / 1000, inc: el.i * RAD, raan: el.raan * RAD,
+          period: el.period, range: this.sat ? norm(sub(c.r, this.sat.r)) / 1000 : null,
+        };
+      }),
     };
   }
 
@@ -1607,9 +1987,30 @@ export class MissionSim {
     const obj = this.sat ?? (this.rocket.liftoff ? this.rocket : null);
     if (!obj) return [];
     const el = rvToElements(obj.r, obj.v);
-    if (!(el.e < 1) || !isFinite(el.period)) return [];
+    const hyper = !(el.e < 1) || !isFinite(el.period);
     const out: Vec3[] = [];
     let r: Vec3 = [...obj.r], v: Vec3 = [...obj.v];
+    // 逃逸双曲线：外推 5 天；地月转移大椭圆：外推一个周期。
+    if (hyper || el.e > 0.3) {
+      // 大偏心率：按局部轨道周期自适应步长，保证近地点处精度。
+      const span = hyper ? 5 * 86400 : el.period;
+      let t = 0;
+      out.push(r);
+      while (t < span && out.length < n * 3) {
+        const rn = norm(r);
+        let h = 0.004 * 2 * Math.PI * Math.sqrt(rn ** 3 / MU_EARTH);
+        const sub = Math.max(1, Math.ceil(h / 120));
+        h = Math.min(h, span - t);
+        for (let k = 0; k < sub; k++) {
+          const s = rk4Trans(r, v, h / sub, (rr) => gravityAccel(rr, { j2: true, j3j4: false }));
+          r = s.r; v = s.v;
+        }
+        t += h;
+        out.push(r);
+        if (norm(r) < R_EARTH) break;
+      }
+      return out;
+    }
     const dt = el.period / n;
     for (let i = 0; i <= n; i++) {
       out.push(r);
@@ -1639,7 +2040,7 @@ export class MissionSim {
       return { sim, ok, score, el, propLeft: R.prop[last] };
     };
     let best = { k: 3, score: -Infinity, res: null as ReturnType<typeof run> | null };
-    const grid = [0.3, 0.6, 1.0, 1.5, 2.0, 2.6, 3.3, 4.2, 5.2, 6.5, 8.0];
+    const grid = [0.3, 0.6, 1.0, 1.5, 2.0, 2.6, 3.3, 4.2, 5.2, 6.5, 8.0, 10, 12.5, 15];
     for (const k of grid) {
       const r = run(k);
       if (r.score > best.score) best = { k, score: r.score, res: r };
@@ -1727,7 +2128,18 @@ function stateAdd(S: { r: Vec3; v: Vec3; q: Quat; w: Vec3; h: number[] }, k: { d
 }
 
 export function fmtOrbit(el: { hp: number; ha: number; i: number }) {
-  return `${(el.hp / 1000).toFixed(1)} × ${(el.ha / 1000).toFixed(1)} km，i = ${(el.i * RAD).toFixed(2)}°`;
+  const ha = Number.isFinite(el.ha) && el.ha > 0 ? `${(el.ha / 1000).toFixed(1)} km` : '∞（逃逸）';
+  return `${(el.hp / 1000).toFixed(1)} × ${ha}，i = ${(el.i * RAD).toFixed(2)}°`;
 }
 
 export { lvlhBasis, perpendicular };
+
+function lunarText(beta: number, missKm: number) {
+  if (missKm < 30000 || Math.abs(beta) <= 1.5) return `轨道面偏差 ${beta.toFixed(2)}°，预测近月高度约 ${Math.max(0, missKm - R_MOON / 1000).toFixed(0)} km`;
+  return `⚠ 月球偏离停泊轨道面 ${beta.toFixed(1)}°，预测错过月心约 ${(missKm / 1e4).toFixed(1)} 万 km，请在任务设置里对准发射窗口`;
+}
+
+/** 最大惯量主轴（近似取对角元最大者） */
+function spinAxisIndex(I: Mat3) {
+  return I[0] >= I[4] && I[0] >= I[8] ? 0 : I[4] >= I[8] ? 1 : 2;
+}

@@ -12,6 +12,10 @@ export const TARGET_PRESETS: (TargetConfig & { id: string; desc: string })[] = [
   { id: 'meo', name: 'MEO 1500 km', perigeeAlt: 1500, apogeeAlt: 1500, inc: 55, desc: '中高轨，远地点圆化' },
   { id: 'meo2000', name: 'MEO 2000 km', perigeeAlt: 2000, apogeeAlt: 2000, inc: 55, desc: '中轨，远地点圆化' },
   { id: 'heo', name: 'HEO 600 × 39700 km', perigeeAlt: 600, apogeeAlt: 39700, inc: 63.4, desc: '闪电轨道，临界倾角冻结近地点' },
+  { id: 'tli', name: '地月转移 TLI', perigeeAlt: 200, apogeeAlt: 384400, inc: 28.5, transfer: 'moon', desc: '200 km 停泊轨道滑行后 TLI 点火，约 4–5 天抵达月球' },
+  { id: 'tmi', name: '火星转移 TMI', perigeeAlt: 200, apogeeAlt: 200, inc: 28.5, transfer: 'mars', vInfKmS: 2.95, desc: '近地点逃逸，C3 ≈ 8.7 km²/s²，霍曼窗口约每 26 个月一次' },
+  { id: 'tve', name: '金星转移', perigeeAlt: 200, apogeeAlt: 200, inc: 28.5, transfer: 'venus', vInfKmS: 2.5, desc: '逆地球公转方向逃逸，C3 ≈ 6.3 km²/s²' },
+  { id: 'tju', name: '木星转移', perigeeAlt: 200, apogeeAlt: 200, inc: 28.5, transfer: 'jupiter', vInfKmS: 8.79, desc: '高能逃逸，C3 ≈ 77 km²/s²，需要重型运载' },
 ];
 
 export const defaultEnv = (): EnvOptions => ({
@@ -49,4 +53,6 @@ export const MISSION_PRESETS: { id: string; name: string; desc: string; launcher
   { id: 'smallsat', name: '固体快响小卫星', desc: 'RU-1S 酒泉 → SSO 500 km', launcherId: 'ru1s', satelliteIndex: 1, siteId: 'jiuquan', targetId: 'sso500' },
   { id: 'equatorial', name: '赤道低倾角', desc: 'RU-2 库鲁 → LEO 400 km', launcherId: 'ru2', satelliteIndex: 0, siteId: 'kourou', targetId: 'leo400' },
   { id: 'molniya', name: '闪电轨道', desc: 'RU-5H 拜科努尔 → HEO 63.4°', launcherId: 'ru5h', satelliteIndex: 1, siteId: 'baikonur', targetId: 'heo' },
+  { id: 'lunar', name: '奔月', desc: 'RU-5H 文昌 → 停泊轨道 → TLI → 月球交会', launcherId: 'ru5h', satelliteIndex: 1, siteId: 'wenchang', targetId: 'tli' },
+  { id: 'mars', name: '火星探测', desc: 'RU-5H 文昌 → 停泊轨道 → 近地点逃逸 C3 8.7', launcherId: 'ru5h', satelliteIndex: 1, siteId: 'wenchang', targetId: 'tmi' },
 ];

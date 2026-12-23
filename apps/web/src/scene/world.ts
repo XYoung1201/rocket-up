@@ -11,12 +11,14 @@ import { SatelliteModel } from './satellite';
 import { LaunchSite } from './pad';
 import { FlightCamera } from './camera';
 import { eciToScene, bodyQuat, eciDir, KM } from './util';
+import { SolarView, type SolarLabel } from './solar';
 import { disposeModels } from './hardware';
 import { ease } from './kinematics';
 import { LaunchCloudPass, marchScale } from './volume';
 import { FlightTrail } from './history';
 import { ExhaustTrail } from './wake';
 import { releaseGas } from './release';
+import { CompanionLayer } from './companions';
 
 export type { CamMode } from './camera';
 export interface ViewOptions {
@@ -59,6 +61,7 @@ export class World extends FlightCamera {
     clouds: true,
   };
   private orbitLine: THREE.Line;
+  private companions = new CompanionLayer();
   private ascentTrail: THREE.Line<FlightTrail>;
   private orbitTrail: THREE.Line<FlightTrail>;
   private clouds = new LaunchCloudPass();
@@ -68,6 +71,8 @@ export class World extends FlightCamera {
   private pixels = new THREE.Vector2();
   private lastCrop = new THREE.Vector4(-1, -1, -1, -1);
   private labelDivs = new Map<string, HTMLDivElement>();
+  private solar: SolarView | null = null;
+  private solarLabels: SolarLabel[] = [];
   private previousTime: number | null = null;
   private satDetached = false;
   private assemblyKey = '';
@@ -105,7 +110,7 @@ export class World extends FlightCamera {
     this.ascentTrail = new THREE.Line(new FlightTrail(32768, 0.095), lineMat(0xffb15a, 0.91));
     this.orbitTrail = new THREE.Line(new FlightTrail(1500, 15), lineMat(0x9b8cff, 0.64));
     for (const l of [this.orbitLine, this.ascentTrail, this.orbitTrail]) l.frustumCulled = false;
-    this.scene.add(this.orbitLine, this.orbitTrail);
+    this.scene.add(this.orbitLine, this.orbitTrail, this.companions.group);
     this.earth.group.add(this.ascentTrail, this.exhaustTrail.mesh);
   }
 
@@ -297,6 +302,25 @@ export class World extends FlightCamera {
     }
     const padTime = tm.phase === 'PRELAUNCH' ? Math.min(t, -30) : t;
     this.site.update(center, gmst, sunDir, padTime, t + this.idle, this.opts.clouds, R?.engineOn ? R.throttle : 0, lift);
+    // 地月转移进入近月段（距月心 < 7 万 km）时，轨道视角改为绕月心环视。
+    const X = tm.transfer;
+    // 转移飞行中未手动缩放时，轨道视角自动拉远，让航天器（及月球）留在画面里。
+    if (X && X.stage !== 'parking' && this.mode === 'orbit' && !this.manual && !(X.moonKm !== null && X.moonKm < 70000)) {
+      const obj = S ?? R;
+      const far = Math.max(obj ? Math.hypot(...obj.r) / 1000 : 0, X.kind === 'moon' ? Math.hypot(...tm.moonEci) / 1000 * 0.6 : 0);
+      const want = THREE.MathUtils.clamp(far * 2.6, RE * 3.42, RE * 900);
+      this.orbitDist += (want - this.orbitDist) * Math.min(1, dtReal * 1.5);
+    }
+    if (X?.kind === 'moon' && X.moonKm !== null && X.moonKm < 70000) {
+      const mp = eciToScene(tm.moonEci, focus);
+      if (!this.orbitPivot) {
+        this.orbitPivot = { pos: mp, radius: 1737.4 };
+        this.orbitDist = Math.min(this.orbitDist, Math.max(8000, X.moonKm * 1.6));
+      } else this.orbitPivot.pos.copy(mp);
+    } else if (this.orbitPivot) {
+      this.orbitPivot = null;
+      this.orbitDist = Math.max(this.orbitDist, RE * 1.2);
+    }
     this.follow(this.site, rk, sat, R, S, center, dtReal, t, delta, age('booster'), age('fairing'));
     this.fitCanvas();
     this.site.setRange(this.camera);
@@ -317,6 +341,7 @@ export class World extends FlightCamera {
       this.opts.clouds && this.mode !== 'orbit',
     );
     this.updatePaths(center, fixed, S?.r ?? null, tm);
+    this.companions.update(tm.companions ?? [], center, this.camera, performance.now(), this.mode === 'orbit' || this.mode === 'wide' || this.mode === 'sat', this.opts.orbit && this.mode === 'orbit');
     const close = this.camera.position.distanceTo(this.focusPos) < 0.52;
     if (this.mode !== 'orbit' && (clean || close || this.mode === 'wide')) {
       this.orbitLine.visible = this.orbitTrail.visible = this.ascentTrail.visible = false;
@@ -355,8 +380,14 @@ export class World extends FlightCamera {
         this.cold = false;
         this.pipeline.warm(this.scene, this.camera);
       }
-      this.earth.renderClouds(this.camera);
-      this.pipeline.render(this.scene, this.camera);
+      if (this.mode === 'solar') {
+        this.solar ??= new SolarView();
+        this.solarLabels = this.solar.update(tm, this.crop.z / Math.max(1, this.crop.w), this.az, this.el, this.solarDist);
+        this.solar.render(this.renderer);
+      } else {
+        this.earth.renderClouds(this.camera);
+        this.pipeline.render(this.scene, this.camera);
+      }
     }
     if (this.capture) {
       // WebGL 画布未保留绘制缓冲，必须在本帧绘制完成的同一任务内读取。
@@ -442,9 +473,15 @@ export class World extends FlightCamera {
 
   private updateLabels(tm: Telemetry, center: THREE.Vector3) {
     const want = new Map<string, { text: string; pos: THREE.Vector3; cls: string }>();
-    if (this.opts.labels && !document.body.classList.contains('ui-hidden')) {
+    const solar = this.mode === 'solar' && this.solar;
+    const cam = solar ? this.solar!.camera : this.camera;
+    if (solar) {
+      if (this.opts.labels && !document.body.classList.contains('ui-hidden')) for (const l of this.solarLabels) want.set('s:' + l.key, l);
+    } else if (this.opts.labels && !document.body.classList.contains('ui-hidden')) {
       if (tm.rocket && this.mode === 'orbit')
         want.set('rocket', { text: '运载火箭', pos: this.rocket.root.position.clone(), cls: '' });
+      if (this.mode === 'orbit' && (tm.transfer?.kind === 'moon' || this.camera.position.distanceTo(center) > 60000))
+        want.set('moon', { text: '月球', pos: this.earth.moon.position.clone(), cls: '' });
       if (tm.sat && this.sat && (this.mode === 'orbit' || this.camera.position.distanceTo(this.sat.root.position) > 2))
         want.set('sat', { text: '卫星', pos: this.sat.root.position.clone(), cls: '' });
       for (const d of tm.debris) {
@@ -454,6 +491,11 @@ export class World extends FlightCamera {
         const dist = this.camera.position.distanceTo(e.obj.position);
         if (dist > 0.4 && dist < 3000) want.set(`d${d.id}`, { text: debrisName(d), pos: e.obj.position.clone(), cls: 'debris' });
       }
+      (tm.companions ?? []).forEach((c, i) => {
+        const pos = new THREE.Vector3(c.r[0] * KM, c.r[2] * KM, -c.r[1] * KM).add(center);
+        if (this.mode === 'orbit' || this.camera.position.distanceTo(pos) < 4000)
+          want.set(`c${i}`, { text: c.range === null ? c.name : `${c.name} · ${c.range < 10 ? c.range.toFixed(2) : c.range.toFixed(0)} km`, pos, cls: 'companion' });
+      });
       if (this.mode === 'orbit') {
         for (const s of tm.stations) {
           const ecef: Vec3 = [
@@ -480,8 +522,8 @@ export class World extends FlightCamera {
         this.labelsEl.appendChild(div);
         this.labelDivs.set(k, div);
       }
-      const blocked = planetOccludes(this.camera.position, w.pos, center);
-      const p = w.pos.project(this.camera);
+      const blocked = !solar && planetOccludes(this.camera.position, w.pos, center);
+      const p = w.pos.project(cam);
       const x = (p.x + 1) * 0.5 * this.crop.z,
         y = (1 - p.y) * 0.5 * this.crop.w;
       if (

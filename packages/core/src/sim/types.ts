@@ -28,11 +28,17 @@ export interface EnvOptions {
   sensorNoise: boolean;
 }
 
+export type TransferKind = 'moon' | 'mercury' | 'venus' | 'mars' | 'jupiter' | 'saturn' | 'uranus' | 'neptune';
+
 export interface TargetConfig {
   name: string;
   perigeeAlt: number; // km
   apogeeAlt: number; // km
   inc: number; // deg
+  /** 转移任务：先入 perigeeAlt 圆停泊轨道，再二次点火地月转移或逃逸。 */
+  transfer?: TransferKind;
+  /** 逃逸任务的双曲剩余速度 km/s */
+  vInfKmS?: number;
 }
 
 export interface MissionConfig {
@@ -75,9 +81,12 @@ export type Command =
   | { cmd: 'cancelManeuver'; id: number }
   | { cmd: 'env'; env: Partial<EnvOptions> }
   | { cmd: 'disturb'; torque: Vec3; duration: number }
+  | { cmd: 'kick'; degPerSec?: number }
   | { cmd: 'deploy' }
   /** 手动驾驶：input 为 [俯仰, 偏航, 滚转] 杆量 −1…1；engine 切换当前发动机开关机。 */
   | { cmd: 'pilot'; on?: boolean; input?: Vec3; throttle?: number; engine?: boolean }
+  /** 伴星：最多 6 颗，按轨道根数（km、°）在当前时刻放入轨道；空列表清除。 */
+  | { cmd: 'companions'; list: CompanionSpec[] }
   /** 跳过发射，直接把卫星注入指定轨道（km、°）。 */
   | { cmd: 'inject'; hp: number; ha: number; inc: number; raan?: number; argp?: number; nu?: number };
 
@@ -170,6 +179,15 @@ export interface SatSnap {
   estimatorReady: boolean;
   burning: boolean;
   dvDelivered: number;
+  /** 再入中：热流 kW/m²、减速过载 g、太阳翼是否已脱落。 */
+  reentry: { heat: number; decel: number; wings: boolean } | null;
+  /** 控制力矩陀螺状态（框架角 °、框架角速度 °/s、奇异度量 0–1、合成角动量 N·m·s） */
+  cmg: { gimbal: number[]; rate: number[]; sing: number; saturated: boolean; h: number; h0: number } | null;
+  spinRpm: number;
+  actuator: 'RW' | 'CMG';
+  spinSet: { rate: number; nutDamp: boolean };
+  /** 章动角：总角动量与本体 Z 轴夹角 ° */
+  nutation: number;
   lat: number;
   lon: number;
   alt: number;
@@ -193,15 +211,58 @@ export interface StationSnap {
   visible: boolean;
 }
 
+export interface CompanionSpec {
+  name: string;
+  hp: number;
+  ha: number;
+  inc: number;
+  raan: number;
+  argp: number;
+  nu: number;
+}
+
+export interface CompanionSnap {
+  name: string;
+  r: Vec3;
+  v: Vec3;
+  lat: number;
+  lon: number;
+  alt: number;
+  hp: number; // km
+  ha: number;
+  inc: number;
+  raan: number;
+  period: number; // s
+  /** 与主星距离 km，主星不存在时为 null。 */
+  range: number | null;
+}
+
 export interface PilotSnap {
   on: boolean;
   input: Vec3;
   throttle: number;
 }
 
+export interface TransferSnap {
+  kind: TransferKind;
+  stage: 'parking' | 'burn' | 'cruise' | 'done';
+  tIgn: number;
+  tArr: number;
+  /** 月球任务：当前与月心距离、最近距离（km）；逃逸任务：地心距离 km。 */
+  moonKm: number | null;
+  minMoonKm: number | null;
+  predictedMissKm: number | null;
+  c3: number | null;
+  text: string;
+}
+
 export interface Telemetry {
   t: number;
+  transfer: TransferSnap | null;
   pilot: PilotSnap;
+  companions: CompanionSnap[];
+  /** 再入解体或坠毁的结局：kind、时刻、落点、峰值热流 kW/m²、最大过载 g（箭体为最大动压 kPa）。 */
+  breakup: { kind: 'satellite' | 'rocket'; t: number; lat: number; lon: number; alt: number; peakHeat: number; peakG: number; duration: number; speed?: number } | null;
   utcMs: number;
   phase: Phase;
   gmst: number;

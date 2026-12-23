@@ -6,7 +6,7 @@ import { MissionSim } from './mission';
 import type { MissionConfig, Command, Telemetry } from './types';
 import type { AscentPlan } from './mission';
 import { defaultMissionConfig, TARGET_PRESETS } from './presets';
-import { LAUNCHER_PRESETS, LAUNCH_SITES } from '../vehicle/launcher';
+import { LAUNCHER_PRESETS, LAUNCH_SITES, sanitizeLauncher } from '../vehicle/launcher';
 import { SATELLITE_PRESETS } from '../vehicle/spacecraft';
 
 const TICK_MS = 33;
@@ -132,11 +132,14 @@ export class Session {
       const l = LAUNCHER_PRESETS.find((x) => x.id === c.launcherId);
       if (l) this.cfg.launcher = structuredClone(l);
     }
-    if (c.launcher) this.cfg.launcher = c.launcher;
+    if (c.launcher) {
+      const l = sanitizeLauncher(c.launcher);
+      if (l) this.cfg.launcher = l;
+    }
     if (c.satelliteIndex !== undefined && SATELLITE_PRESETS[c.satelliteIndex]) this.cfg.satellite = structuredClone(SATELLITE_PRESETS[c.satelliteIndex]);
     if (c.targetId) {
       const t = TARGET_PRESETS.find((x) => x.id === c.targetId);
-      if (t) this.cfg.target = { name: t.name, perigeeAlt: t.perigeeAlt, apogeeAlt: t.apogeeAlt, inc: t.inc };
+      if (t) this.cfg.target = { name: t.name, perigeeAlt: t.perigeeAlt, apogeeAlt: t.apogeeAlt, inc: t.inc, ...(t.transfer ? { transfer: t.transfer, vInfKmS: t.vInfKmS } : {}) };
     }
     if (c.target) {
       const t = { ...this.cfg.target, ...c.target };
@@ -145,6 +148,15 @@ export class Session {
       t.apogeeAlt = clamp(t.apogeeAlt, t.perigeeAlt, 500000, t.perigeeAlt);
       t.inc = clamp(t.inc, 0, 180, 41.5);
       t.name = String(t.name ?? '').slice(0, 60) || `自定义 ${t.perigeeAlt}×${t.apogeeAlt} km`;
+      // 转移任务字段只取本次补丁里明确给出的值，避免切换普通轨道后残留。
+      const kinds = ['moon', 'mercury', 'venus', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune'];
+      if (typeof c.target.transfer === 'string' && kinds.includes(c.target.transfer)) {
+        t.perigeeAlt = Math.min(t.perigeeAlt, 2000);
+        t.vInfKmS = c.target.transfer === 'moon' ? undefined : clamp(c.target.vInfKmS, 0.5, 20, 3);
+      } else {
+        delete t.transfer;
+        delete t.vInfKmS;
+      }
       this.cfg.target = t;
     }
     if (c.siteId && LAUNCH_SITES.some((s) => s.id === c.siteId)) this.cfg.siteId = c.siteId;
@@ -226,6 +238,7 @@ export class Session {
     if (s.phase === 'COUNTDOWN' || s.phase === 'PRELAUNCH') return 20;
     if (s.phase === 'ASCENT') return 50;
     if (s.rocket.engineOn || s.sat?.burning) return 50;
+    if (s.sat?.reentry) return 20;
     return 10000;
   }
 

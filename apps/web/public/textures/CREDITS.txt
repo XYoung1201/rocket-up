@@ -22,3 +22,7 @@ They do not depict live weather. No endorsement is implied.
 上述原图经缩放、WebP 压缩，用于椭球地表与大气的实时合成。
 着色器加入昼夜过渡、随时间变化的云层、地表照明和大气效果。
 图中云层用于模拟环境，不代表实时气象。以上署名仅适用于列出的三个文件。
+
+太阳与太阳系其他行星纹理（sun.webp、planet_mercury/venus/mars/jupiter/saturn/uranus/neptune.webp、saturn_ring.png）
+来自 Solar System Scope / INOVE（https://www.solarsystemscope.com/textures/），同样遵循 CC BY 4.0；
+由用户本地「卫星轨道模拟器.html」中内嵌的纹理还原为独立文件，用于真实太阳系三维场景的行星表面贴图。

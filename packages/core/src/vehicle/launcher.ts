@@ -209,3 +209,65 @@ export const LAUNCH_SITES: LaunchSite[] = [
   { id: 'baikonur', name: '拜科努尔', lat: 45.92, lon: 63.342, alt: 90 },
   { id: 'tanegashima', name: '种子岛', lat: 30.4, lon: 130.975, alt: 20 },
 ];
+
+/** 校验外部（界面编辑、分享链接）传入的构型，越界数值收回合理范围，结构错误返回 null。 */
+export function sanitizeLauncher(raw: unknown): LauncherConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const num = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
+  const text = (v: unknown, d: string, max = 24) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : d);
+  const fuelOf = (v: unknown): FuelId => (typeof v === 'string' && v in FUELS ? (v as FuelId) : 'kerolox');
+  const cycleOf = (fuel: FuelId, v: unknown): EngineCycle => {
+    if (fuel === 'solid') return 'solid';
+    const ok = typeof v === 'string' && v !== 'solid' && v in CYCLES && v in FUELS[fuel].ispVac;
+    return ok ? (v as EngineCycle) : 'gas';
+  };
+  const diameter = num(o.diameter, 1, 8, 3.35);
+  const rawStages = Array.isArray(o.stages) ? o.stages.slice(0, 4) : [];
+  if (!rawStages.length) return null;
+  const stages: StageConfig[] = rawStages.map((x, i) => {
+    const s = (x ?? {}) as Record<string, unknown>;
+    const fuel = fuelOf(s.fuel);
+    const st: StageConfig = {
+      name: text(s.name, i === 0 ? '芯一级' : `第 ${i + 1} 级`, 12),
+      fuel,
+      cycle: cycleOf(fuel, s.cycle),
+      engines: Math.round(num(s.engines, 1, 33, 1)),
+      thrustVacPerEngine: num(s.thrustVacPerEngine, 2e3, 1e7, 500e3),
+      propellant: num(s.propellant, 100, 2e6, 50000),
+      throttleMin: num(s.throttleMin, 0.3, 1, 0.55),
+      restarts: Math.round(num(s.restarts, 0, 5, i === rawStages.length - 1 ? 2 : 0)),
+      diameter: num(s.diameter, 0.6, 8, diameter),
+    };
+    if (typeof s.dryMass === 'number' && Number.isFinite(s.dryMass)) st.dryMass = num(s.dryMass, 20, 3e5, 1000);
+    return st;
+  });
+  let boosters: BoosterConfig | null = null;
+  const b = o.boosters as Record<string, unknown> | null | undefined;
+  if (b && typeof b === 'object' && num(b.count, 0, 8, 0) >= 1) {
+    const fuel = fuelOf(b.fuel);
+    boosters = {
+      count: Math.round(num(b.count, 1, 8, 4)),
+      fuel,
+      cycle: cycleOf(fuel, b.cycle),
+      engines: Math.round(num(b.engines, 1, 9, 1)),
+      thrustVacPerEngine: num(b.thrustVacPerEngine, 1e4, 1e7, 900e3),
+      propellant: num(b.propellant, 500, 6e5, 38000),
+      diameter: num(b.diameter, 0.6, 6, 2),
+    };
+    if (typeof b.dryMass === 'number' && Number.isFinite(b.dryMass)) boosters.dryMass = num(b.dryMass, 50, 1e5, 3000);
+  }
+  const fr = (o.fairing ?? {}) as Record<string, unknown>;
+  const name = text(o.name, '自定义运载器', 32);
+  const code = (/^[A-Za-z][\w-]{0,9}/.exec(name)?.[0] ?? 'custom').toLowerCase();
+  return {
+    id: code,
+    name,
+    diameter,
+    stages,
+    boosters,
+    fairing: { mass: num(fr.mass, 100, 1e4, 1800), length: num(fr.length, 3, 25, 10.5), diameter: num(fr.diameter, 1.2, 9, Math.max(diameter, 2.2)) },
+    maxQ: num(o.maxQ, 15000, 90000, 38000),
+    maxG: num(o.maxG, 2.5, 9, 4.5),
+  };
+}

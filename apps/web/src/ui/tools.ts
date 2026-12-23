@@ -9,6 +9,7 @@ const KEY = 'rocket-up:config';
 /** 可分享的配置只含预设 id 与数值，不含任意对象。 */
 export interface SharedConfig {
   launcherId?: string;
+  launcher?: unknown;
   satelliteIndex?: number;
   targetId?: string;
   target?: { name: string; perigeeAlt: number; apogeeAlt: number; inc: number };
@@ -23,8 +24,9 @@ export function snapshot(cfg: MissionConfig = store.config!): SharedConfig {
   const cat = store.catalog;
   const sat = cat?.satellites.findIndex((s) => s.name === cfg.satellite.name) ?? -1;
   const tgt = cat?.targets.find((t) => t.name === cfg.target.name);
+  const preset = cat?.launchers.some((l) => l.id === cfg.launcher.id && l.name === cfg.launcher.name);
   return {
-    launcherId: cfg.launcher.id,
+    ...(preset ? { launcherId: cfg.launcher.id } : { launcher: cfg.launcher }),
     satelliteIndex: sat >= 0 ? sat : undefined,
     ...(tgt ? { targetId: tgt.id } : { target: { ...cfg.target } }),
     siteId: cfg.siteId,
@@ -44,6 +46,8 @@ export function sanitize(raw: unknown): SharedConfig | null {
   const o = raw as Record<string, unknown>;
   const out: SharedConfig = {
     launcherId: str(o.launcherId, 40),
+    // 构型对象由仿真会话逐项校验。
+    launcher: o.launcher && typeof o.launcher === 'object' ? o.launcher : undefined,
     satelliteIndex: numv(o.satelliteIndex),
     targetId: str(o.targetId, 40),
     siteId: str(o.siteId, 40),

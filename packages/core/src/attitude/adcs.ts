@@ -9,7 +9,8 @@ import {
 } from '../math';
 import { lvlhBasis } from '../env/frames';
 
-export type AttMode = 'OFF' | 'DETUMBLE' | 'SUN' | 'NADIR' | 'INERTIAL' | 'TARGET' | 'THRUST';
+export type AttMode = 'OFF' | 'DETUMBLE' | 'SUN' | 'NADIR' | 'INERTIAL' | 'TARGET' | 'THRUST' | 'SPIN';
+export type Actuator = 'RW' | 'CMG';
 export type ControlLaw = 'PD' | 'PID' | 'SMC';
 
 export const ATT_MODE_NAMES: Record<AttMode, string> = {
@@ -20,6 +21,7 @@ export const ATT_MODE_NAMES: Record<AttMode, string> = {
   INERTIAL: '惯性定向',
   TARGET: '地面目标凝视',
   THRUST: '变轨推力定向',
+  SPIN: '自旋稳定',
 };
 
 export interface AdcsSettings {
@@ -34,6 +36,10 @@ export interface AdcsSettings {
   useEstimator: boolean;
   desatGain: number;
   autoSequence: boolean;
+  /** 三轴稳定执行机构：反作用飞轮或控制力矩陀螺（金字塔构型 4 × SGCMG） */
+  actuator: Actuator;
+  /** 自旋稳定：转速 rad/s、是否启用章动阻尼 */
+  spin: { rate: number; nutDamp: boolean };
 }
 
 export const defaultAdcsSettings = (): AdcsSettings => ({
@@ -48,6 +54,8 @@ export const defaultAdcsSettings = (): AdcsSettings => ({
   useEstimator: true,
   desatGain: 0.004,
   autoSequence: true,
+  actuator: 'RW',
+  spin: { rate: 5 * (2 * Math.PI) / 60, nutDamp: true },
 });
 
 export interface RefContext {
@@ -208,3 +216,63 @@ export function bdotDipole(bDotBody: Vec3, mMax: number): Vec3 {
 }
 
 export { qRotate };
+
+/* ================= 控制力矩陀螺（CMG）================= */
+
+/** 金字塔构型斜装角 β = 54.73°，四个单框架 CMG 的角动量在三轴上近似各向同性。 */
+const BETA = Math.acos(1 / Math.sqrt(3));
+
+/** 各 CMG 转子角动量方向（本体系），δ 为框架角。 */
+export function cmgMomentum(delta: number[], h0: number): Vec3 {
+  const cb = Math.cos(BETA), sb = Math.sin(BETA);
+  const [d1, d2, d3, d4] = delta;
+  return [
+    h0 * (-cb * Math.sin(d1) - Math.cos(d2) + cb * Math.sin(d3) + Math.cos(d4)),
+    h0 * (Math.cos(d1) - cb * Math.sin(d2) - Math.cos(d3) + cb * Math.sin(d4)),
+    h0 * sb * (Math.sin(d1) + Math.sin(d2) + Math.sin(d3) + Math.sin(d4)),
+  ];
+}
+
+/** 雅可比 A = ∂H/∂δ（3×4，按列存放） */
+export function cmgJacobian(delta: number[], h0: number): Vec3[] {
+  const cb = Math.cos(BETA), sb = Math.sin(BETA);
+  const [d1, d2, d3, d4] = delta;
+  return [
+    [-h0 * cb * Math.cos(d1), -h0 * Math.sin(d1), h0 * sb * Math.cos(d1)],
+    [h0 * Math.sin(d2), -h0 * cb * Math.cos(d2), h0 * sb * Math.cos(d2)],
+    [h0 * cb * Math.cos(d3), h0 * Math.sin(d3), h0 * sb * Math.cos(d3)],
+    [-h0 * Math.sin(d4), h0 * cb * Math.cos(d4), h0 * sb * Math.cos(d4)],
+  ];
+}
+
+/**
+ * 奇异鲁棒（SR）操纵律：δ̇ = Aᵀ (A Aᵀ + λ E)⁻¹ Ḣ，Ḣ = −τ。
+ * λ 随奇异度量 m = √det(A Aᵀ)/h0³ 减小而指数增大；E 为非对角扰动矩阵，帮助逃离内部奇异。
+ */
+export function cmgSteer(delta: number[], h0: number, tauCmd: Vec3, rateMax: number, t: number) {
+  const A = cmgJacobian(delta, h0);
+  const M = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (const a of A) for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) M[i * 3 + j] += a[i] * a[j];
+  const det0 = M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+  const m = Math.sqrt(Math.max(0, det0)) / h0 ** 3;
+  const lam = 0.01 * h0 * h0 * Math.exp(-10 * m);
+  const e1 = 0.01 * Math.sin(0.5 * t), e2 = 0.01 * Math.sin(0.5 * t + Math.PI / 2), e3 = 0.01 * Math.sin(0.5 * t + Math.PI);
+  const E = [1, e3, e2, e3, 1, e1, e2, e1, 1];
+  for (let k = 0; k < 9; k++) M[k] += lam * E[k];
+  const d = M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+  const Mi = [
+    (M[4] * M[8] - M[5] * M[7]) / d, (M[2] * M[7] - M[1] * M[8]) / d, (M[1] * M[5] - M[2] * M[4]) / d,
+    (M[5] * M[6] - M[3] * M[8]) / d, (M[0] * M[8] - M[2] * M[6]) / d, (M[2] * M[3] - M[0] * M[5]) / d,
+    (M[3] * M[7] - M[4] * M[6]) / d, (M[1] * M[6] - M[0] * M[7]) / d, (M[0] * M[4] - M[1] * M[3]) / d,
+  ];
+  const hd: Vec3 = neg(tauCmd);
+  const y: Vec3 = [Mi[0] * hd[0] + Mi[1] * hd[1] + Mi[2] * hd[2], Mi[3] * hd[0] + Mi[4] * hd[1] + Mi[5] * hd[2], Mi[6] * hd[0] + Mi[7] * hd[1] + Mi[8] * hd[2]];
+  const rate = A.map((a) => dot(a, y));
+  let k = 1;
+  for (const x of rate) if (Math.abs(x) > rateMax) k = Math.min(k, rateMax / Math.abs(x));
+  const ddot = rate.map((x) => x * k);
+  // 实际输出力矩 τ = −A δ̇
+  const tau: Vec3 = [0, 0, 0];
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) tau[j] -= A[i][j] * ddot[i];
+  return { ddot, tau, sing: m, saturated: k < 1 };
+}

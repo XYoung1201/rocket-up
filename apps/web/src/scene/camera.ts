@@ -7,7 +7,7 @@ import { KM, eciDir } from './util';
 import { R } from './earth';
 import { ease } from './kinematics';
 
-export type CamMode = 'pad' | 'chase' | 'orbit' | 'sat' | 'engine' | 'wide';
+export type CamMode = 'pad' | 'chase' | 'orbit' | 'sat' | 'engine' | 'wide' | 'solar';
 
 const clamp = T.MathUtils.clamp;
 const lerp = T.MathUtils.lerp;
@@ -34,8 +34,12 @@ export class FlightCamera {
   el = PAD_EL;
   dist = 0;
   orbitDist = R * 3.42;
+  /** 太阳系机位的观察距离（场景单位，1 AU = 100） */
+  solarDist = 420;
+  /** 轨道视角的环绕中心（默认地心；地月转移近月段切到月心） */
+  orbitPivot: { pos: T.Vector3; radius: number } | null = null;
   private orbitStart = true;
-  private manual = false;
+  protected manual = false;
   private transfer: { t: number; offset: T.Vector3; dir: T.Vector3; distance: number } | null = null;
   private zoom = 1;
   private pan = 0;
@@ -103,7 +107,8 @@ export class FlightCamera {
   private adjustZoom(k: number) {
     this.manual = true;
     this.transfer = null;
-    if (this.mode === 'orbit') this.orbitDist = clamp(this.orbitDist * k, R * 1.08, R * 60);
+    if (this.mode === 'solar') this.solarDist = clamp(this.solarDist * k, 12, 9000);
+    else if (this.mode === 'orbit') this.orbitDist = clamp(this.orbitDist * k, (this.orbitPivot?.radius ?? R) * 1.08, R * 900);
     else {
       this.zoom = clamp(this.zoom * k, 0.047, 220000);
       const limit = Math.max(1, this.zoom) * 0.68;
@@ -121,6 +126,10 @@ export class FlightCamera {
     if (m === 'orbit') {
       this.orbitDist = R * 3.42;
       this.orbitStart = true;
+    } else if (m === 'solar') {
+      this.az = -1.15;
+      this.el = 0.62;
+      this.solarDist = 420;
     } else if (m === 'sat') {
       this.az = 0.63;
       this.el = 0.365;
@@ -183,6 +192,7 @@ export class FlightCamera {
     if (!Rk && !S) return;
     const cam = this.camera;
     const frame = this.aperture(dt);
+    if (this.mode === 'solar') return;
     const position = Rk ? rocket.root.position : sat.root.position;
     const up = position.clone().sub(center).normalize();
     const fwd = eciDir((Rk ?? S)!.v);
@@ -217,12 +227,13 @@ export class FlightCamera {
         this.el = clamp(Math.asin(n.y) + 0.135, -1.25, 1.25);
         this.orbitStart = false;
       }
-      const d = this.orbitDist;
+      const pivot = this.orbitPivot?.pos ?? center;
+      const d = Math.max(this.orbitDist, (this.orbitPivot?.radius ?? R) * 1.08);
       cam.position
         .set(Math.cos(this.el) * Math.cos(this.az) * d, Math.sin(this.el) * d, Math.cos(this.el) * Math.sin(this.az) * d)
-        .add(center);
+        .add(pivot);
       cam.up.set(0, 1, 0);
-      target.copy(center);
+      target.copy(pivot);
       viewHeight = Math.min(viewHeight, frame.width);
     } else if (this.mode === 'wide' && Rk) {
       // 远景机位从箭尖和工位的相对位置构图。穿云后沿着烟迹跟随，稀薄大气中拉回至分离体的尺度。

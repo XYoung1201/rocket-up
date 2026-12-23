@@ -2,6 +2,7 @@
 import type { Telemetry } from '@rocket-up/core';
 import { store } from '../net';
 import { groundProjection, footprint, rad, deg } from './projection';
+import { COMP_COLORS } from './colors';
 
 const gold = '#ffc75a',
   pathBlue = '#bddcff',
@@ -210,6 +211,13 @@ export class GroundMap {
       c.fillRect(u - 2.5, v - 2.5, 5, 5);
       label(st.name, u, v, st.visible ? stationGreen : '#d6e6f1');
     }
+    (tm.companions ?? []).forEach((cp, i) => {
+      const u = x(cp.lon),
+        v = y(cp.lat);
+      disc(u, v, 5, '#0b172c');
+      disc(u, v, 3.8, COMP_COLORS[i]);
+      label(cp.name, u, v, COMP_COLORS[i]);
+    });
     disc(px, py, 8, '#0b172c');
     disc(px, py, 6.7, gold);
     disc(px, py, 4, '#ffffff');

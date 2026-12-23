@@ -228,6 +228,8 @@ export class Store {
             this.events.push(e);
             const im = /(.+)落区：(-?[\d.]+)°, (-?[\d.]+)°/.exec(e.text);
             if (im) this.impacts.push({ label: im[1], lat: +im[2], lon: +im[3] });
+            const bk = /^卫星再入解体：(-?[\d.]+)°, (-?[\d.]+)°/.exec(e.text);
+            if (bk) this.impacts.push({ label: '卫星解体', lat: +bk[1], lon: +bk[2] });
           }
           if (this.events.length > 800) this.events.splice(0, this.events.length - 800);
           this.newEvents = m.events;

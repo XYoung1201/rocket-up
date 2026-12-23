@@ -1,12 +1,14 @@
 /** 工具区与任务概览共用位置。切换工具不遮挡桌面取景框。 */
 import type { AttMode, ControlLaw, EnvOptions, ManeuverRequest, Telemetry, AdcsSettings } from '@rocket-up/core';
-import { defaultAdcsSettings, DEG, RAD, MU_EARTH, R_EARTH, G0, ATT_MODE_NAMES, MISSION_PRESETS } from '@rocket-up/core';
+import { defaultAdcsSettings, DEG, RAD, MU_EARTH, R_EARTH, G0, ATT_MODE_NAMES, MISSION_PRESETS, rvToElements, FUELS, CYCLES, buildLauncherSpec, LAUNCHER_PRESETS, lunarWindows, hohmannWindow, PLANETS } from '@rocket-up/core';
+import type { LauncherConfig, FuelId, EngineCycle, StageConfig, CompanionSpec } from '@rocket-up/core';
 import { deck, PHASE_NAMES, type MusicPhase } from './audio';
 import { saveLocal, hasSaved, clearSaved, copyShareLink } from './tools';
 import { store } from '../net';
 import type { World, ViewOptions } from '../scene/world';
 import { h, group, field, note, seg, chips, markChip, toggle, range, select, num, f, fmtDur } from './dom';
 import { Chart } from './chart';
+import { COMP_COLORS } from './colors';
 
 interface Panel {
   title: string;
@@ -32,6 +34,7 @@ export class Flyout {
       rocket: rocketPanel(),
       orbit: orbitPanel(),
       attitude: attitudePanel(),
+      companions: companionsPanel(),
       view: viewPanel(world),
     };
     this.entries.forEach((b) =>
@@ -123,8 +126,9 @@ function missionPanel(): Panel {
       cat.satellites.findIndex((s) => s.name === cfg.satellite.name),
     );
     const tgt = cat.targets.find((t) => t.name === cfg.target.name);
+    const customRocket = !cat.launchers.some((l) => l.id === cfg.launcher.id && l.name === cfg.launcher.name);
     const launcher = select(
-      cat.launchers.map((l) => [l.id, l.name]),
+      [...cat.launchers.map((l): [string, string] => [l.id, l.name]), ...(customRocket ? [[cfg.launcher.id, cfg.launcher.name + '（自定义）'] as [string, string]] : [])],
       cfg.launcher.id,
       (v) => store.configure({ launcherId: v }),
       locked,
@@ -212,6 +216,7 @@ function missionPanel(): Panel {
         field('发射时刻 · UTC', epochInput(cfg.launchEpochMs, locked)),
         field('倒计时', countdown),
       ),
+      ...(cfg.target.transfer ? [windowView(locked)] : []),
       h(
         'details',
         { class: 'advanced' },
@@ -294,6 +299,56 @@ function missionPanel(): Panel {
     );
   }
 
+  /** 转移任务的发射窗口：地月任务按轨道面对准月球抵达方向，行星任务按霍曼相位角。 */
+  function windowView(locked: boolean) {
+    const cfg = store.config!;
+    const cat = store.catalog!;
+    const site = cat.sites.find((s) => s.id === cfg.siteId)!;
+    const fmt = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
+    const box = h('div');
+    // 倒计时结束才点火，窗口时刻对应点火时刻。
+    const lead = cfg.countdown * 1000;
+    if (cfg.target.transfer === 'moon') {
+      const res = lunarWindows(cfg.launchEpochMs + lead, site, cfg.target.inc, 3);
+      const ok = Math.abs(res.betaNow) <= 1.5;
+      box.append(
+        h('div', { class: ok ? 'note' : 'note bad', text: ok ? `当前发射时刻在窗口内：月球抵达方向偏离停泊轨道面 ${res.betaNow.toFixed(2)}°。` : `当前发射时刻不在窗口内：月球抵达方向偏离停泊轨道面 ${res.betaNow.toFixed(1)}°，中途修正需要更多推进剂。` }),
+      );
+      const list = h('div', { class: 'window-list' });
+      for (const w of res.windows.slice(0, 4)) {
+        const b = h('button', { class: 'btn ghost window-item', disabled: locked });
+        b.append(h('span', { text: fmt(w.bestMs) + ' UTC' }), h('small', { text: `窗口 ${Math.round((w.endMs - w.startMs) / 60e3)} min · 偏差 ${w.betaDeg.toFixed(2)}°` }));
+        b.addEventListener('click', () => store.configure({ launchEpochMs: w.bestMs - lead }));
+        list.append(b);
+      }
+      if (!res.windows.length) list.append(note('未来 3 天内没有窗口，可调整发射日期或倾角。'));
+      box.append(list, note('点选窗口会把发射时刻设到窗口中心（已扣除倒计时）。停泊轨道滑行约一圈后 TLI，飞行约 3.5–4.5 天，途中两次中途修正。'));
+      return group('地月转移窗口', box);
+    }
+    const id = cfg.target.transfer!;
+    const w = hohmannWindow(id, cfg.launchEpochMs + lead);
+    const days = (w.nextMs - cfg.launchEpochMs - lead) / 864e5;
+    const vInf = cfg.target.vInfKmS ?? w.vInf / 1000;
+    box.append(
+      h('div', { class: 'kv-grid' },
+        ...[
+          ['目标', PLANETS[id].name],
+          ['霍曼飞行时间', `${w.tofDays.toFixed(0)} 天`],
+          ['理想相位角', `${w.phaseIdeal.toFixed(1)}°`],
+          ['当前相位角', `${w.phaseNow.toFixed(1)}°`],
+          ['会合周期', `${(w.synodicDays / 30.44).toFixed(1)} 个月`],
+          ['所需 C3', `${(vInf * vInf).toFixed(1)} km²/s²`],
+        ].map(([k, v]) => h('div', {}, h('span', { text: k }), h('b', { text: v }))),
+      ),
+      h('div', { class: Math.abs(days) < 15 ? 'note' : 'note bad', text: Math.abs(days) < 15 ? `当前日期处于窗口附近（最佳日 ${fmt(w.nextMs).slice(0, 10)}）。` : `下一窗口：${fmt(w.nextMs).slice(0, 10)}（${days.toFixed(0)} 天后）。窗口外发射仍会逃逸，但到不了目标行星。` }),
+    );
+    const go = h('button', { class: 'btn ghost', text: '把发射日期设到窗口', disabled: locked || Math.abs(days) < 0.5, style: 'width:100%;margin-top:6px' });
+    go.addEventListener('click', () => store.configure({ launchEpochMs: w.nextMs - lead }));
+    const vin = num(+vInf.toFixed(2), 0.05, (x) => store.configure({ target: { ...cfg.target, vInfKmS: x } }), 0.5, 20, locked);
+    box.append(go, field('双曲剩余速度 v∞ · km/s', vin));
+    return group('行星际窗口', box);
+  }
+
   function epochInput(ms: number, locked: boolean) {
     const d = new Date(ms);
     const iso = d.toISOString().slice(0, 16);
@@ -359,8 +414,152 @@ function missionPanel(): Panel {
 }
 
 /* ================= 火箭 ================= */
+/** 构型编辑：级数、燃料、发动机、推进剂、助推器与名称，实时估算推重比与理想 Δv。 */
+function builder(L: LauncherConfig, locked: boolean) {
+  const d = structuredClone(L);
+  const wrap = h('div');
+  const summary = h('div', { class: 'note' });
+  const body = h('div');
+  const fuels = Object.keys(FUELS) as FuelId[];
+  const cyclesFor = (fuel: FuelId) => (Object.keys(CYCLES) as EngineCycle[]).filter((c) => (fuel === 'solid' ? c === 'solid' : c !== 'solid' && c in FUELS[fuel].ispVac));
+  const numField = (label: string, value: number, step: number, set: (v: number) => void, lo: number, hi: number) => {
+    const i = num(value, step, (v) => (set(v), estimate()), lo, hi, locked);
+    i.step = 'any';
+    return h('div', {}, h('div', { class: 'mini-label', text: label }), i);
+  };
+  const engineRow = (
+    o: { fuel: FuelId; cycle: EngineCycle; engines: number; thrustVacPerEngine: number; propellant: number; diameter?: number },
+    title: string,
+    extra?: Node,
+  ) => {
+    const fuel = select(fuels.map((k) => [k, FUELS[k].name]), o.fuel, (v) => {
+      o.fuel = v as FuelId;
+      if (!cyclesFor(o.fuel).includes(o.cycle)) o.cycle = cyclesFor(o.fuel)[0];
+      draw();
+    }, locked);
+    const cycle = select(cyclesFor(o.fuel).map((k) => [k, CYCLES[k].name]), o.cycle, (v) => ((o.cycle = v as EngineCycle), estimate()), locked || o.fuel === 'solid');
+    return h(
+      'div',
+      { class: 'build-card' },
+      h('div', { class: 'build-head' }, h('b', { text: title }), extra ?? ''),
+      h('div', { class: 'build-grid two' }, fuel, cycle),
+      h(
+        'div',
+        { class: 'build-grid' },
+        numField('发动机', o.engines, 1, (v) => (o.engines = Math.round(v)), 1, 33),
+        numField('单台推力 kN', o.thrustVacPerEngine / 1000, 10, (v) => (o.thrustVacPerEngine = v * 1000), 2, 10000),
+        numField('推进剂 t', o.propellant / 1000, 1, (v) => (o.propellant = v * 1000), 0.1, 2000),
+        numField('直径 m', o.diameter ?? d.diameter, 0.1, (v) => (o.diameter = v), 0.6, 8),
+      ),
+    );
+  };
+  function estimate() {
+    try {
+      const sp = buildLauncherSpec(d);
+      const pay = (store.config?.satellite.dryMass ?? 0) + (store.config?.satellite.propellant ?? 0);
+      const m0 = sp.liftoffMass + pay;
+      const s0 = sp.stages[0],
+        b = sp.boosters;
+      const tSl = s0.thrustVac * (s0.ispSl / s0.ispVac) + (b ? b.count * b.thrustVac * (b.ispSl / b.ispVac) : 0);
+      const twr = tSl / (m0 * G0);
+      // 理想 Δv：助推器与芯一级并联段 + 其余串联级。
+      let m = m0,
+        dv = 0;
+      sp.stages.forEach((st, i) => {
+        if (i === 0 && b) {
+          const tb = Math.min(b.burnTime, st.burnTime);
+          const used = (b.count * b.mdot + st.mdot) * tb;
+          const isp = (b.count * b.thrustVac + st.thrustVac) / ((b.count * b.mdot + st.mdot) * G0);
+          dv += isp * G0 * Math.log(m / (m - used));
+          m -= used + b.count * b.dryMass;
+          const rest = st.propellant - st.mdot * tb;
+          dv += st.ispVac * G0 * Math.log(m / (m - rest));
+          m -= rest + st.dryMass;
+        } else {
+          dv += st.ispVac * G0 * Math.log(m / (m - st.propellant));
+          m -= st.propellant + st.dryMass;
+        }
+        if (i === sp.stages.length - 1) m += st.dryMass;
+      });
+      const ok = twr >= 1.15 && dv >= 9300;
+      summary.className = 'note' + (ok ? '' : ' bad');
+      summary.innerHTML = `起飞质量 <b>${f(m0 / 1000, 1)} t</b>　起飞推重比 <b>${f(twr, 2)}</b>　理想 Δv <b>${f(dv, 0)} m/s</b><br>${
+        twr < 1.15 ? '推重比不足 1.15，无法离台。' : dv < 9300 ? '理想 Δv 低于近地轨道所需的约 9.3 km/s。' : '构型可行，应用后由弹道规划确认能否入轨。'
+      }`;
+    } catch {
+      summary.textContent = '参数无效';
+    }
+  }
+  function draw() {
+    const nameInput = h('input', { type: 'text', value: d.name, maxlength: 32, disabled: locked });
+    nameInput.addEventListener('change', () => (d.name = nameInput.value.trim() || d.name));
+    const stageCount = chips(
+      ['1', '2', '3', '4'].map((k): [string, string] => [k, k + ' 级']),
+      String(d.stages.length),
+      (v) => {
+        const n = +v;
+        while (d.stages.length < n) {
+          const last = d.stages[d.stages.length - 1];
+          const next: StageConfig = { ...last, name: `第 ${d.stages.length + 1} 级`, propellant: last.propellant * 0.3, engines: 1, thrustVacPerEngine: last.thrustVacPerEngine * 0.3, restarts: 2, diameter: Math.max(1, (last.diameter ?? d.diameter) * 0.8) };
+          if (next.fuel === 'solid') next.fuel = 'hypergolic', (next.cycle = 'gas');
+          delete next.dryMass;
+          d.stages.push(next);
+        }
+        d.stages.length = n;
+        draw();
+      },
+    );
+    const bType = chips(
+      [
+        ['none', '无助推'],
+        ['solid', '固体助推'],
+        ['liquid', '液体助推'],
+      ],
+      !d.boosters ? 'none' : d.boosters.fuel === 'solid' ? 'solid' : 'liquid',
+      (v) => {
+        if (v === 'none') d.boosters = null;
+        else if (v === 'solid') d.boosters = { count: d.boosters?.count ?? 4, fuel: 'solid', cycle: 'solid', engines: 1, thrustVacPerEngine: 950e3, propellant: 38000, diameter: 2 };
+        else d.boosters = { count: d.boosters?.count ?? 4, fuel: 'kerolox', cycle: 'staged', engines: 2, thrustVacPerEngine: 1200e3, propellant: 90000, diameter: 3 };
+        draw();
+      },
+    );
+    const bCount = d.boosters
+      ? chips(
+          ['2', '3', '4', '6', '8'].map((k): [string, string] => [k, '× ' + k]),
+          String(d.boosters.count),
+          (v) => ((d.boosters!.count = +v), draw()),
+        )
+      : null;
+    body.replaceChildren(
+      group('名称', nameInput),
+      group('级数', stageCount),
+      ...d.stages.map((st, i) => engineRow(st, `${i + 1}. ${st.name}`)),
+      group('助推器', bType, bCount ?? ''),
+      d.boosters ? engineRow(d.boosters, `助推器 × ${d.boosters.count}`) : '',
+      group('箭体直径'),
+      h('div', { class: 'build-grid two' }, numField('芯级直径 m', d.diameter, 0.1, (v) => (d.diameter = v), 1, 8), numField('整流罩长度 m', d.fairing.length, 0.5, (v) => (d.fairing.length = v), 3, 25)),
+    );
+    body.querySelectorAll<HTMLButtonElement>('.chips button').forEach((b) => (b.disabled = locked));
+    estimate();
+  }
+  draw();
+  const apply = h('button', { class: 'btn', text: '应用构型并重新规划', disabled: locked });
+  apply.addEventListener('click', () => store.configure({ launcher: d }));
+  const presets = select(
+    [['', '从预设载入…'], ...LAUNCHER_PRESETS.map((p): [string, string] => [p.id, p.name])],
+    '',
+    (id) => {
+      const p = LAUNCHER_PRESETS.find((x) => x.id === id);
+      if (p) store.configure({ launcherId: p.id });
+    },
+    locked,
+  );
+  wrap.append(locked ? note('任务已启动，复位后可编辑构型。') : '', presets, body, summary, h('div', { class: 'button-row', style: 'grid-template-columns:1fr' }, apply));
+  return wrap;
+}
+
 function rocketPanel(): Panel {
-  let sub: 'stack' | 'limits' = 'stack';
+  let sub: 'stack' | 'build' | 'limits' = 'stack';
   return {
     title: '运载火箭',
     render() {
@@ -369,7 +568,9 @@ function rocketPanel(): Panel {
       const content = h('div');
       const show = () => {
         content.replaceChildren();
-        if (sub === 'stack') {
+        if (sub === 'build') {
+          content.append(builder(L, !preLaunch()));
+        } else if (sub === 'stack') {
           if (L.boosters) {
             const b = L.boosters;
             content.append(
@@ -411,6 +612,7 @@ function rocketPanel(): Panel {
         seg(
           [
             ['stack', '级间构型'],
+            ['build', '构型编辑'],
             ['limits', '约束与制导'],
           ],
           sub,
@@ -446,6 +648,122 @@ function stageCard(
     h('small', { text: `${engines} × ${f(thrust / 1000, 0)} kN · ${cycle}${restarts ? ` · 可再启动 ${restarts} 次` : ''}` }),
     h('small', { text: `${f(prop / 1000, 1)} t${dry ? ` / ${f(dry / 1000, 1)} t` : ''}` }),
   );
+}
+
+/* ================= 伴星 ================= */
+function companionsPanel(): Panel {
+  let rows: CompanionSpec[] | null = null;
+  const live = h('div');
+  const fromSat = (phase: number, name: string): CompanionSpec => {
+    const el = store.tm?.sat?.el;
+    if (!el) return { name, hp: 500, ha: 500, inc: 45, raan: 0, argp: 0, nu: phase };
+    return { name, hp: Math.round(el.hp / 100) / 10, ha: Math.round(el.ha / 100) / 10, inc: +el.i.toFixed(2), raan: +el.raan.toFixed(2), argp: +el.argp.toFixed(2), nu: +(((el.nu + phase) % 360 + 360) % 360).toFixed(1) };
+  };
+  const current = (): CompanionSpec[] =>
+    (store.tm?.companions ?? []).map((c) => {
+      const el = rvToElements(c.r, c.v);
+      const deg = (x: number) => +((x * RAD + 360) % 360).toFixed(2);
+      return { name: c.name, hp: +c.hp.toFixed(1), ha: +c.ha.toFixed(1), inc: +c.inc.toFixed(2), raan: deg(el.raan), argp: deg(el.argp), nu: deg(el.nu) };
+    });
+  function table(): HTMLElement {
+    const list = rows!;
+    const wrap = h('div');
+    list.forEach((c, i) => {
+      const cell = (k: keyof CompanionSpec, label: string, lo: number, hi: number) => {
+        const inp = num(c[k] as number, 1, (v) => ((c[k] as number) = v), lo, hi);
+        inp.step = 'any';
+        inp.setAttribute('aria-label', `${c.name} ${label}`);
+        return h('div', {}, h('div', { class: 'mini-label', text: label }), inp);
+      };
+      const name = h('input', { type: 'text', value: c.name, maxlength: 16 });
+      name.addEventListener('change', () => (c.name = name.value.trim() || c.name));
+      const del = h('button', { class: 'icon', title: '移除', 'aria-label': '移除' + c.name, text: '×' });
+      del.addEventListener('click', () => (list.splice(i, 1), redraw()));
+      wrap.append(
+        h(
+          'div',
+          { class: 'build-card' },
+          h('div', { class: 'build-head' }, h('i', { class: 'swatch', style: `background:${COMP_COLORS[i]}` }), name, del),
+          h('div', { class: 'build-grid three' }, cell('hp', '近地点 km', 160, 400000), cell('ha', '远地点 km', 160, 400000), cell('inc', '倾角 °', 0, 180), cell('raan', '升交点 °', -360, 360), cell('argp', '近地点幅角 °', -360, 360), cell('nu', '真近点角 °', -360, 360)),
+        ),
+      );
+    });
+    return wrap;
+  }
+  const body = h('div');
+  function redraw() {
+    const list = rows!;
+    const add = (spec: () => CompanionSpec) =>
+      h('button', {
+        class: 'btn ghost',
+        disabled: list.length >= 6,
+        onclick: () => {
+          list.push(spec());
+          redraw();
+        },
+      });
+    const same = add(() => fromSat(20 * (list.length + 1), `伴星 ${list.length + 1}`));
+    same.textContent = '同轨伴飞';
+    const rnd = add(() => {
+      const hp = 300 + Math.round(Math.random() * 1200);
+      return { name: `伴星 ${list.length + 1}`, hp, ha: hp + Math.round(Math.random() * 800), inc: Math.round(Math.random() * 980) / 10, raan: Math.round(Math.random() * 360), argp: Math.round(Math.random() * 360), nu: Math.round(Math.random() * 360) };
+    });
+    rnd.textContent = '随机轨道';
+    const apply = h('button', { class: 'btn', text: '应用并同屏显示' });
+    apply.addEventListener('click', () => {
+      for (const i of body.querySelectorAll('input')) if (!i.reportValidity()) return;
+      store.command({ cmd: 'companions', list: list.map((c) => ({ ...c, ha: Math.max(c.ha, c.hp) })) });
+      rows = null;
+    });
+    const clear = h('button', { class: 'btn ghost', text: '清空' });
+    clear.addEventListener('click', () => {
+      list.length = 0;
+      store.command({ cmd: 'companions', list: [] });
+      redraw();
+    });
+    body.replaceChildren(
+      note('最多 6 颗伴星，与主星在同一时钟下按 J2 与大气阻力外推。轨道全景、航迹地图同屏显示，下方实时给出相对距离。'),
+      h('div', { class: 'button-row' }, same, rnd, clear),
+      table(),
+      h('div', { class: 'button-row', style: 'grid-template-columns:1fr' }, apply),
+      group('实时对比'),
+      live,
+    );
+  }
+  return {
+    title: '伴星对比',
+    render() {
+      if (!rows) rows = current();
+      redraw();
+      if (store.tm) this.update!(store.tm);
+      return body;
+    },
+    update(tm) {
+      const list = tm.companions ?? [];
+      if (!list.length) {
+        live.replaceChildren(note('尚未放置伴星。'));
+        return;
+      }
+      live.replaceChildren(
+        h(
+          'table',
+          { class: 'comp-table' },
+          h('tr', {}, ...['', '高度 km', '近×远 km', '倾角', '相距 km'].map((t) => h('th', { text: t }))),
+          ...list.map((c, i) =>
+            h(
+              'tr',
+              {},
+              h('td', {}, h('i', { class: 'swatch', style: `background:${COMP_COLORS[i]}` }), c.name),
+              h('td', { text: f(c.alt, 0) }),
+              h('td', { text: `${f(c.hp, 0)}×${f(c.ha, 0)}` }),
+              h('td', { text: f(c.inc, 1) + '°' }),
+              h('td', { text: c.range === null ? '—' : f(c.range, 0) }),
+            ),
+          ),
+        ),
+      );
+    },
+  };
 }
 
 /* ================= 轨道 ================= */
@@ -667,11 +985,19 @@ function attitudePanel(): Panel {
   store.on('reset', () => (s = defaultAdcsSettings()));
   const send = (settings: Record<string, unknown>) => store.command({ cmd: 'adcs', settings });
   const dist = { axis: 0, mag: 0.05, dur: 20 };
+  const kick = { mag: 2 };
+  let show: () => void = () => {};
+  let shownMode = '';
+  let shownAct = '';
+  /** 随遥测刷新的读数行 */
+  let live: HTMLElement | null = null;
+  let liveFn: ((tm: Telemetry) => string) | null = null;
 
   function modeView() {
     const S = store.tm!.sat!;
+    shownMode = S.mode;
     modeChips = chips(
-      (['DETUMBLE', 'SUN', 'NADIR', 'INERTIAL', 'TARGET', 'OFF'] as AttMode[]).map((m) => [m, ATT_MODE_NAMES[m]]),
+      (['DETUMBLE', 'SUN', 'NADIR', 'INERTIAL', 'TARGET', 'SPIN', 'OFF'] as AttMode[]).map((m) => [m, ATT_MODE_NAMES[m]]),
       S.mode,
       (m) => {
         send({ mode: m, autoSequence: false });
@@ -707,6 +1033,24 @@ function attitudePanel(): Panel {
     );
     const dep = h('button', { class: 'btn ghost', text: S.deploy >= 1 ? '帆板已展开' : '展开太阳翼', disabled: S.deploy >= 1 });
     dep.addEventListener('click', () => store.command({ cmd: 'deploy' }));
+    // 自旋模式有自己的参数；其他模式显示偏置与凝视目标，避免无关控件堆叠
+    if (S.mode === 'SPIN') {
+      live = h('div', { class: 'note' });
+      liveFn = (tm) => `转速 ${tm.sat!.spinRpm.toFixed(2)} rpm　章动角 ${tm.sat!.nutation.toFixed(2)}°　自旋轴指向误差 ${tm.sat!.attErrAngle.toFixed(2)}°`;
+      return h(
+        'div',
+        {},
+        group('工作模式', modeChips, auto),
+        group(
+          '自旋稳定',
+          field('目标转速', range(0, 20, 0.5, S.spinSet.rate, (v) => `${v.toFixed(1)} rpm`, (v) => send({ spin: { rate: (v * 2 * Math.PI) / 60, nutDamp: store.tm!.sat!.spinSet.nutDamp } }))),
+          toggle('章动阻尼', '推力器衰减 ω 与角动量的夹角，关闭后可观察章动锥运动', S.spinSet.nutDamp, (v) => send({ spin: { rate: (store.tm!.sat!.spinSet.rate * 2 * Math.PI) / 60, nutDamp: v } })),
+          live,
+        ),
+        note('绕最大惯量主轴自旋，自旋轴指向轨道法向。推力器起旋与进动，飞轮在本模式下降速到零，磁力矩器负责卸载。可到“扰动”里施加随机脉冲检验稳定性。'),
+      );
+    }
+    live = null;
     return h(
       'div',
       {},
@@ -727,9 +1071,27 @@ function attitudePanel(): Panel {
       store.tm!.sat!.law,
       (v) => send({ law: v }),
     );
+    const S = store.tm!.sat!;
+    shownAct = S.actuator;
+    const act = seg(
+      [
+        ['RW', '反作用飞轮'],
+        ['CMG', '控制力矩陀螺'],
+      ] as ['RW' | 'CMG', string][],
+      S.actuator,
+      (v) => send({ actuator: v }),
+    );
+    live = h('div', { class: 'note' });
+    liveFn = (tm) => {
+      const c = tm.sat!.cmg;
+      if (tm.sat!.actuator !== 'CMG' || !c) return `飞轮合成角动量 ${tm.sat!.hTotal.toFixed(2)} N·m·s${tm.sat!.wheelSat ? '　已饱和' : ''}`;
+      return `框架角 ${c.gimbal.map((g) => g.toFixed(0) + '°').join(' / ')}　奇异度量 ${c.sing.toFixed(2)}${c.sing < 0.3 ? '（接近奇异）' : ''}　角动量 ${c.h.toFixed(1)} / ${(c.h0 * 3.26).toFixed(0)} N·m·s`;
+    };
     return h(
       'div',
       {},
+      group('执行机构', act, live),
+      note('控制力矩陀螺为 4 个单框架 CMG 金字塔构型（斜装角 54.7°），奇异鲁棒操纵律；力矩能力约为飞轮的数十倍，大角度机动快得多，但接近奇异构型时输出力矩方向受限。'),
       group('控制律', lawSeg),
       note(
         'PD：带速率限幅的比例微分；PID：增加积分项抑制常值扰动；SMC：滑模控制，边界层饱和函数抑制抖振。所有控制律输出经飞轮伪逆分配，饱和时自动磁卸载。',
@@ -848,6 +1210,11 @@ function attitudePanel(): Panel {
         h('div', { class: 'row' }, apply),
       ),
       note('用于检验控制律鲁棒性：大于飞轮力矩能力（约 0.25 N·m）时姿态将偏离，角速度超过 0.3 °/s 后 RCS 自动介入。'),
+      group(
+        '随机扰动脉冲',
+        field('角速度增量', range(0.5, 6, 0.5, kick.mag, (v) => `${v.toFixed(1)} °/s`, (v) => (kick.mag = v), true)),
+        h('div', { class: 'row' }, h('button', { class: 'btn danger', text: '施加随机脉冲', onclick: () => store.command({ cmd: 'kick', degPerSec: kick.mag }) })),
+      ),
     );
   }
 
@@ -861,7 +1228,10 @@ function attitudePanel(): Panel {
         );
       const content = h('div');
       const views = { mode: modeView, law: lawView, est: estView, dist: distView };
-      const show = () => content.replaceChildren(views[sub]());
+      show = () => {
+        live = null;
+        content.replaceChildren(views[sub]());
+      };
       show();
       return h(
         'div',
@@ -884,6 +1254,9 @@ function attitudePanel(): Panel {
       if (!S) return;
       if (modeChips?.isConnected) markChip(modeChips, S.mode);
       if (autoT?.isConnected) autoT.checked = S.autoSeq;
+      // 进入或离开自旋模式、切换执行机构时，重绘对应子页
+      if ((sub === 'mode' && (S.mode === 'SPIN') !== (shownMode === 'SPIN')) || (sub === 'law' && S.actuator !== shownAct)) show();
+      if (live?.isConnected && liveFn) live.textContent = liveFn(tm);
     },
     stale: (tm) => stateSig(tm) !== sig,
   };
@@ -1019,6 +1392,7 @@ function viewPanel(world: World): Panel {
         ['发射台、跟随', '1  /  2'],
         ['卫星、轨道', '3  /  4'],
         ['发动机、远景', '5  /  6'],
+        ['太阳系', '7'],
         ['隐藏或恢复界面', 'H'],
         ['切换全屏', 'F'],
         ['返回', 'Esc'],

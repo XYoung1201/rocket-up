@@ -9,6 +9,7 @@ import { Instruments } from './ui/dock';
 import { Overview } from './ui/overview';
 import { icon, installSymbols } from './ui/icons';
 import { Pilot } from './ui/pilot';
+import { Ending } from './ui/ending';
 import { deck } from './ui/audio';
 import { bootConfig, copyShareLink, screenshot } from './ui/tools';
 
@@ -20,6 +21,7 @@ const world = new World($<HTMLCanvasElement>('gl'));
 const panel = new Flyout(world);
 const data = new Instruments();
 const overview = new Overview();
+const ending = new Ending();
 const pilot = new Pilot((m) => overview.notify(m, true));
 const compact = matchMedia('(max-width: 759px), (max-height: 539px)');
 const cameraButtons = document.querySelectorAll<HTMLButtonElement>('#cameras button');
@@ -31,7 +33,7 @@ function placeSkip() {
   else locationTitle.append(jump);
 }
 placeSkip();
-const keys: CamMode[] = ['pad', 'chase', 'sat', 'orbit', 'engine', 'wide'];
+const keys: CamMode[] = ['pad', 'chase', 'sat', 'orbit', 'engine', 'wide', 'solar'];
 
 function toggleBrief(on: boolean) {
   body.classList.toggle('brief-open', on);
@@ -154,7 +156,7 @@ addEventListener('click', (e) => {
   if (e.detail > 0 && document.activeElement instanceof HTMLButtonElement) document.activeElement.blur();
 });
 addEventListener('keydown', (e) => {
-  if ($<HTMLDialogElement>('confirmReset').open || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if ($<HTMLDialogElement>('confirmReset').open || $<HTMLDialogElement>('endModal').open || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
   const focus = e.target as HTMLElement;
   // 编辑文字、数字和日期时保留原生输入。显示开关和滑杆不应吞掉机位快捷键。
   const control = focus.matches('input[type=checkbox],input[type=radio],input[type=range]');
@@ -254,6 +256,45 @@ function syncPhase(tm: Telemetry) {
   ready();
 }
 
+/** 转移任务状态条：停泊滑行倒计时、点火、巡航距离与近月预测。 */
+const xferEl = document.getElementById('xferStrip')!;
+let xferSig = '';
+function xferStrip(tm: Telemetry) {
+  const X = tm.transfer;
+  if (!X || tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN') {
+    if (!xferEl.hidden) xferEl.hidden = true;
+    return;
+  }
+  const parts: [string, string][] = [];
+  const moon = X.kind === 'moon';
+  parts.push([moon ? '地月转移' : '行星际逃逸', X.text]);
+  if (X.stage === 'parking' && X.tIgn > 0) parts.push(['点火倒计时', fmtClock(X.tIgn - tm.t)]);
+  if (moon && X.stage !== 'parking' && X.tArr > tm.t) parts.push(['预计抵达', fmtClock(X.tArr - tm.t)]);
+  if (moon && X.predictedMissKm != null && X.stage !== 'parking') parts.push(['预测近月高度', `${Math.max(0, X.predictedMissKm - 1737.4).toFixed(0)} km`]);
+  if (moon && X.minMoonKm != null && X.stage === 'done') parts.push(['最近距月心', `${X.minMoonKm.toFixed(0)} km`]);
+  if (!moon && X.c3 != null) parts.push(['C3', `${X.c3.toFixed(2)} km²/s²`]);
+  const sig = parts.map((p) => p.join(':')).join('|');
+  if (sig === xferSig) return;
+  xferSig = sig;
+  xferEl.hidden = false;
+  xferEl.replaceChildren(...parts.map(([k, v], i) => {
+    const s = document.createElement('span');
+    if (i === 0) s.textContent = v;
+    else {
+      s.textContent = k + ' ';
+      const b = document.createElement('b');
+      b.textContent = v;
+      s.append(b);
+    }
+    return s;
+  }));
+}
+function fmtClock(s: number) {
+  s = Math.max(0, s);
+  const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), mm = Math.floor((s % 3600) / 60), ss = Math.floor(s % 60);
+  return d > 0 ? `${d} 天 ${hh} 时 ${mm} 分` : `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
 let lastT = performance.now(),
   lastSlow = 0;
 function loop(now: number) {
@@ -269,6 +310,8 @@ function loop(now: number) {
     lastSlow = now;
     overview.update(tm);
     pilot.update(tm);
+    ending.update(tm);
+    xferStrip(tm);
     deck.update(tm);
     updateCameras();
     panel.tick(tm);

@@ -12,6 +12,7 @@
   <body>
     <canvas id="gl" aria-label="三维发射场与航天器"></canvas>
     <div id="labels" aria-hidden="true"></div>
+    <div id="xferStrip" class="xfer-strip" role="status" hidden></div>
     <aside id="rail" aria-label="任务控制">
       <header class="brand">
         <img src="/logo.png" alt="Rocket Up 蓝金徽标" width="62" height="62" />
@@ -62,6 +63,7 @@
           <div id="satControls" hidden>
             <button class="action-row" data-panel="orbit"><i data-icon="orbit"></i>轨道机动<i data-icon="next"></i></button>
             <button class="action-row" data-panel="attitude"><i data-icon="point"></i>姿态控制<i data-icon="next"></i></button>
+            <button class="action-row" data-panel="companions"><i data-icon="share"></i>伴星对比<i data-icon="next"></i></button>
           </div>
         </section>
       </div>
@@ -97,6 +99,7 @@
           <button data-cam="wide" title="全景跟踪（6）">远景</button>
           <button data-cam="sat" title="卫星特写（3）">卫星</button>
           <button data-cam="orbit" title="轨道全景（4）">轨道</button>
+          <button data-cam="solar" title="太阳系（7）">太阳系</button>
         </nav>
         <nav class="tools" aria-label="画面工具">
           <button id="btnShot" class="icon" title="截图导出 PNG（P）" aria-label="截图导出 PNG" data-icon="shot"></button>
@@ -142,6 +145,15 @@
       <form method="dialog">
         <button value="cancel" class="btn secondary" autofocus>取消</button
         ><button value="reset" class="btn danger">复位任务</button>
+      </form>
+    </dialog>
+    <dialog id="endModal" aria-labelledby="endTitle">
+      <h2 id="endTitle"></h2>
+      <p id="endText"></p>
+      <dl id="endStats" class="end-stats"></dl>
+      <form method="dialog">
+        <button value="stay" class="btn secondary" autofocus>留在现场</button
+        ><button value="reset" class="btn">复位任务</button>
       </form>
     </dialog>
     <div id="boot">

@@ -219,14 +219,14 @@ function tabOrbit(): Tab {
       if (!S) return;
       const e = S.el;
       kv.set('hp', f(e.hp / 1000, 2), e.hp < 160e3 ? 'bad' : '');
-      kv.set('ha', f(e.ha / 1000, 2));
+      kv.set('ha', e.ha < 0 ? '∞' : f(e.ha / 1000, 2));
       kv.set('a', f(e.a / 1000, 2));
       kv.set('e', f(e.e, 6));
       kv.set('i', f(e.i, 3));
       kv.set('raan', f(e.raan, 3));
       kv.set('argp', f(e.argp, 2));
       kv.set('nu', f(e.nu, 2));
-      kv.set('T', f(e.period / 60, 2));
+      kv.set('T', e.period > 0 ? f(e.period / 60, 2) : '—');
       kv.set('u', f(e.argLat, 2));
       kv.set('alt', f(S.alt / 1000, 2));
       kv.set('v', f(S.speed, 1));
