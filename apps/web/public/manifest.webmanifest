@@ -1,0 +1,16 @@
+{
+  "name": "Rocket Up · 飞行控制台",
+  "short_name": "Rocket Up",
+  "description": "火箭发射、星箭分离、轨道控制与姿态控制一体化仿真",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d192a",
+  "theme_color": "#0d192a",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
