@@ -63,9 +63,11 @@ void main(){
     float shadow=cloudShadow(d,horizon*.001,mu,sunHeight);
     ground*=mix(1.,shadow,smoothstep(.18,1.5,altitude));
   }
-  ground*=.025+.97*day;
+  ground*=(.025+.97*day)*(1.-.52*storm.w)*(1.-.24*storm.y*(1.-water));
+  ground+=ground*storm.z*vec3(2.2,2.6,3.4);
   vec3 air=mix(vec3(.004,.008,.02),vec3(.462,.693,.894),day);
-  float fog=1.-exp(-horizon*mix(.000259,.000069,smoothstep(.1,4.,altitude)));
+  air=overcast(air,day);
+  float fog=1.-exp(-horizon*(1.+3.4*storm.y)*mix(.000259,.000069,smoothstep(.1,4.,altitude)));
   vec3 col=mix(ground,air,fog);
   // 云底高于全部地形，从云上俯视时与地球视线的积分区间相同，直接复用低分辨率云层。
   if(weather&&!digital&&altitude>1.71&&altitude<45.){
@@ -127,6 +129,7 @@ export function landscape(site: string, sky: Record<string, T.IUniform>) {
       sunDir: sky.sunDir,
       up: sky.up,
       weather: sky.weather,
+      storm: sky.storm,
       altitude: sky.altitude,
       time: sky.time,
       gmst: sky.gmst,
@@ -226,6 +229,15 @@ function lightningMast(m: PadPalette, height: number) {
   return hw.build('避雷塔', false);
 }
 
+const MASTS = [
+  [-80, -57],
+  [41, -86],
+  [92, 20],
+  [-52, 88],
+];
+/** 避雷塔尖位置，雷暴时闪电可能落在这里 */
+export const mastTips = (H: number) => MASTS.map(([x, z]) => new T.Vector3(x, H * 1.235 - 1.1, z));
+
 export function rangeFacilities(m: PadPalette, H: number, site: string, sky: SkyLight, coast: T.Vector2, waterZ: number) {
   const group = new T.Group();
   const hw = new Hardware();
@@ -234,15 +246,11 @@ export function rangeFacilities(m: PadPalette, H: number, site: string, sky: Sky
   const apron = new T.Mesh(new T.PlaneGeometry(192, 192), apronSurface());
   apron.rotation.x = -Math.PI / 2;
   apron.position.y = -8.34;
+  apron.name = '场坪';
   apron.receiveShadow = true;
   group.add(apron);
   const mast = lightningMast(m, H * 1.235);
-  for (const [x, z] of [
-    [-80, -57],
-    [41, -86],
-    [92, 20],
-    [-52, 88],
-  ]) {
+  for (const [x, z] of MASTS) {
     const tower = mast.clone();
     tower.position.set(x, -8.43, z);
     group.add(tower);

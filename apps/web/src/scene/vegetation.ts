@@ -1,5 +1,6 @@
 /** 远处树冠。每个林丛由若干深度独立的树冠组成，法线重建和叶缘噪声共享太阳方向。 */
 import * as T from 'three';
+import { storm, STORM_GLSL } from './weather';
 import { rand } from './util';
 /** 用固定种子的分枝生成 16 种树冠。RG 是朝向，B 是遮蔽和叶色变化，A 保留枝间缝隙。
  * 深度只在初始化时用来选出前排枝叶，GPU 每个片元只需一次带 mip 的采样。 */
@@ -111,6 +112,7 @@ varying vec3 leaf,light;
 varying float range;
 uniform sampler2D crowns;
 uniform float day,arid;
+${STORM_GLSL}
 void main(){
   float r=length(plane);
   #ifdef GROUND
@@ -130,9 +132,11 @@ void main(){
     vec3 deep=mix(vec3(.012,.036,.018),vec3(.073,.065,.029),arid);
     vec3 top=mix(vec3(.105,.151,.039),vec3(.242,.202,.061),arid);
     vec3 foliage=mix(deep,top,((.57*ao+.43)+.2*n.y)*(.21+.65*leaf.x+.15*packedLeaf.b));
-    foliage*=lum*(.36+.865*ndl)*(.38+.72*ao)*(.035+.965*day);
+    foliage*=lum*(.36+.865*ndl)*(.38+.72*ao)*(.035+.965*day)*(1.-.5*storm.w);
+    foliage+=foliage*storm.z*vec3(2.2,2.6,3.4);
     vec3 air=mix(vec3(.004,.008,.02),vec3(.462,.693,.894),day);
-    float mist=1.-exp(-range*.368);
+    air=overcast(air,day);
+    float mist=1.-exp(-range*(.368+1.1*storm.y));
     gl_FragColor=vec4(mix(foliage,air,mist),alpha);
   #endif
   #include <logdepthbuf_fragment>
@@ -177,7 +181,7 @@ export function forest(site: string, light: SkyLight, coast: T.Vector2) {
   geo.setAttribute('variation', new T.InstancedBufferAttribute(new Float32Array(variation), 3));
   for (const ground of [true, false]) {
     const mat = new T.ShaderMaterial({
-      uniforms: { ...light, crowns: { value: crowns }, arid: { value: +arid } },
+      uniforms: { ...light, storm, crowns: { value: crowns }, arid: { value: +arid } },
       vertexShader,
       fragmentShader,
       defines: ground ? { GROUND: 1 } : {},

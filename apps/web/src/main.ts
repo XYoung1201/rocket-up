@@ -20,6 +20,7 @@ installSymbols();
 const world = new World($<HTMLCanvasElement>('gl'));
 (window as unknown as { __ru: unknown }).__ru = { world, store };
 const panel = new Flyout(world);
+world.storm.onStrike = (d, k) => deck.thunder(d, k);
 const data = new Instruments();
 const overview = new Overview();
 overview.onCore = () => world.mode === 'core' || world.mode === 'landing';
@@ -327,6 +328,7 @@ function loop(now: number) {
     ending.update(tm);
     xferStrip(tm);
     deck.update(tm, world.mode);
+    deck.climate(world.rainLevel, world.windLevel);
     updateCameras();
     sequence.update(tm);
     panel.tick(tm);

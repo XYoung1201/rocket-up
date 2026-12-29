@@ -3,9 +3,10 @@ import * as T from 'three';
 import { geodeticToEcef, enuBasis, DEG, type VehicleGeometry } from '@rocket-up/core';
 import { ease } from './kinematics';
 import { padFinishes, tower, launchTable } from './gantry';
-import { landscape, rangeFacilities } from './range';
+import { landscape, mastTips, rangeFacilities } from './range';
 import { PadEffects } from './padfx';
 import { ApronLight } from './apronLight';
+import { storm } from './weather';
 
 const axes = (v: number[]) => new T.Vector3(v[0], v[2], -v[1]);
 
@@ -23,6 +24,10 @@ export class LaunchSite {
   private readonly effects: PadEffects;
   readonly apron: ApronLight;
   readonly opening: number;
+  /** 避雷塔尖，场区局部坐标 m */
+  readonly masts: T.Vector3[];
+  private readonly concrete: T.MeshStandardMaterial;
+  daylight = 1;
   private readonly lights: T.SpotLight[] = [];
   private readonly reflected: T.PointLight[] = [];
   private readonly up: T.Vector3;
@@ -65,6 +70,8 @@ export class LaunchSite {
       this.effects.group,
     );
     this.enu.add(this.ground, this.station);
+    this.masts = mastTips(H);
+    this.concrete = (this.station.getObjectByName('场坪') as T.Mesh).material as T.MeshStandardMaterial;
     // 两座投光灯舱由对角方向照向箭体。灯光的衰减距离以 km 计。
     for (const s of [-1, 1]) {
       const lamp = new T.SpotLight(s > 0 ? 0xe5efff : 0xffe7bd, 0, H * 0.0024, 0.55, 0.62, 2);
@@ -93,8 +100,14 @@ export class LaunchSite {
     this.frame.position.copy(this.padEcef).applyQuaternion(this.frame.quaternion).add(center);
     const elevation = this.up.clone().applyQuaternion(this.frame.quaternion).dot(sun);
     const day = ease(elevation, -0.16, 0.21);
-    const dusk = 1 - ease(elevation, -0.08, 0.16);
-    this.ground.material.uniforms.day.value = day;
+    // 天色昏暗时，场区灯光提前点亮。
+    const dusk = Math.max(1 - ease(elevation, -0.08, 0.16), 0.55 * storm.value.w ** 2);
+    this.ground.material.uniforms.day.value = this.daylight = day;
+    // 雨水打湿场坪：颜色变深、反光增强。
+    const wet = storm.value.y;
+    this.concrete.color.setScalar(1 - 0.42 * wet);
+    this.concrete.roughness = 0.95 - 0.6 * wet;
+    this.concrete.metalness = 0.018 + 0.16 * wet;
     this.sunDir.value.copy(sun);
     this.hoist.rotation.y = -0.87 - 1.04 * ease(t, -26, -12);
     this.arms.forEach((a, i) => {

@@ -3,6 +3,7 @@
  * 两个密度场分别在发射台 ENU 和当前发动机坐标下求值，独立于相机朝向和实时帧率。
  */
 import * as T from 'three';
+import { storm } from './weather';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import type { RocketSnap } from '@rocket-up/core';
 import type { RocketModel } from './rocket';
@@ -406,7 +407,7 @@ export class LaunchCloudPass {
     };
     basis(site.enu, u.padEye.value, u.padSun.value, u.padFrame.value);
     basis(rocket.inner, u.rocketEye.value, u.rocketSun.value, u.rocketFrame.value);
-    u.day.value = T.MathUtils.smoothstep(u.padSun.value.y, -0.16, 0.21);
+    u.day.value = T.MathUtils.smoothstep(u.padSun.value.y, -0.16, 0.21) * (1 - 0.42 * storm.value.w);
     u.reach.value = Math.max(
       u.ground.value ? u.padEye.value.length() + u.bounds.value.length() + 60 : 0,
       u.flight.value ? u.rocketEye.value.length() + Math.min(1350, lift + 8) * 1.05 : 0,

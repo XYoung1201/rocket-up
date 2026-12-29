@@ -20,6 +20,8 @@ import { ExhaustTrail } from './wake';
 import { releaseGas } from './release';
 import { CompanionLayer } from './companions';
 import { ReturningCore } from './returning';
+import { StormEffects, storm } from './storm';
+import { ClimateModel } from '../ui/climate';
 
 export type { CamMode } from './camera';
 export interface ViewOptions {
@@ -62,6 +64,12 @@ export class World extends FlightCamera {
     clouds: true,
   };
   private orbitLine: THREE.Line;
+  readonly climate = new ClimateModel();
+  readonly storm = new StormEffects();
+  /** 相机处的雨声与风声强度 0..1 */
+  rainLevel = 0;
+  windLevel = 0;
+  private eye = new THREE.Vector3();
   private companions = new CompanionLayer();
   readonly core: ReturningCore;
   private coreTrail: THREE.Line<FlightTrail>;
@@ -106,7 +114,7 @@ export class World extends FlightCamera {
     this.scene.environment = pm.fromScene(studio, 0.04).texture;
     studio.dispose();
     pm.dispose();
-    this.scene.add(this.rocket.root, this.satGhost, this.engineLight);
+    this.scene.add(this.rocket.root, this.satGhost, this.engineLight, this.storm.group);
     this.core = new ReturningCore(this.scene);
     this.satGhost.visible = false;
     this.rocket.root.scale.setScalar(KM);
@@ -366,11 +374,12 @@ export class World extends FlightCamera {
     const atLanding = !!landing && this.camera.position.distanceTo(landing) < this.camera.position.distanceTo(pads);
     this.site.setRange(this.camera, !atLanding);
     const camAlt = cameraAltitude(this.camera.position, center);
+    this.updateClimate(dtReal, camAlt, atLanding);
     if (C)
       this.core.update(
         C, rk, focus, center, gmst, t, t + this.idle, sunDir,
         store.running ? Math.min(dtReal, 0.05) * THREE.MathUtils.clamp(store.warp, 0.25, 4) : 0,
-        this.camera, this.mode !== 'orbit' && this.mode !== 'solar', atLanding, null, 0,
+        this.camera, this.mode !== 'orbit' && this.mode !== 'solar', atLanding, this.climate.air, storm.value.z,
       );
     this.updateDebris(tm.debris, b, a, f, focus, t);
     const fixed = R ? ecefScene(eciToEcef(R.r, gmst)) : null;
@@ -446,6 +455,26 @@ export class World extends FlightCamera {
       fn(this.renderer.domElement);
     }
     this.updateLabels(tm, center);
+  }
+
+  /** 天气只作用在对流层内：雨幕限于云底以下，云量随相机升高淡出。 */
+  private updateClimate(dt: number, alt: number, atLanding: boolean) {
+    const { climate, storm: fx } = this;
+    const bolt = climate.update(dt);
+    const shown = this.opts.clouds && this.mode !== 'orbit' && this.mode !== 'solar' && !this.opts.digital;
+    const under = shown ? 1 - ease(alt, 1.5, 2.6) : 0;
+    const air = climate.air;
+    const site = atLanding ? this.core.site! : this.site!;
+    if (bolt && under > 0.5) fx.strike(bolt, atLanding ? [] : this.site!.masts);
+    site.enu.updateWorldMatrix(true, false);
+    site.enu.worldToLocal(this.eye.copy(this.camera.position));
+    const lens = this.renderer.getDrawingBufferSize(this.pixels).y / (2 * Math.tan((this.camera.fov * Math.PI) / 360));
+    const water = atLanding && this.core.site!.isWater;
+    // 场坪远离相机时没有可靠的地面高度，雨幕照常，水花和草屑停用。
+    fx.update(dt, air, site.enu, this.eye, atLanding ? this.core.site!.weatherGroundY : -8.35, water, site.daylight * (1 - 0.5 * air.cloud), under, lens);
+    this.rainLevel = air.rain * under;
+    this.windLevel = Math.max(0, air.wind - 0.3) * under;
+    storm.value.set(shown ? air.cloud * (1 - ease(alt, 12, 30)) : 0, air.rain * under, fx.flash * under, Math.min(1, air.cloud * 0.72 + air.thunder * 0.28) * under);
   }
 
   private updateDebris(list: DebrisSnap[], b: Telemetry, a: Telemetry, f: number, focus: Vec3, t: number) {

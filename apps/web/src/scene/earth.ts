@@ -4,6 +4,7 @@ import { rand, KM } from './util';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { planetVertex, planetFragment, cumulusVertex, cumulusFragment } from './atmosphere';
 import { noiseMap } from './noise';
+import { storm } from './weather';
 
 export const R = 6378.137;
 const flat = 1 - 1 / 298.257223563;
@@ -90,6 +91,8 @@ export class EarthSystem {
   private sunColor = new T.Color(0xfff7ec);
   private dawnColor = new T.Color(0xffb378);
   private up = new T.Vector3();
+  private grey = new T.Color();
+  private black = new T.Color();
   private cumulus = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType, depthBuffer: false });
   private cumulusQuad: FullScreenQuad;
   private view = { invProjection: { value: new T.Matrix4() }, cameraTurn: { value: new T.Matrix3() } };
@@ -109,6 +112,7 @@ export class EarthSystem {
       sunDir: { value: new T.Vector3(1, 0, 0) },
       clouds3D: { value: clouds },
       weather: { value: true },
+      storm,
       observer: { value: new T.Vector3() },
       observerC: { value: 1 },
       up: { value: this.up },
@@ -242,13 +246,17 @@ export class EarthSystem {
     const mist = this.scene.fog as T.FogExp2;
     mist.density = 0.89 * (1 - T.MathUtils.smoothstep(alt, 0.32, 3.28));
     mist.color.setRGB(0.005 + 0.446 * day, 0.009 + 0.631 * day, 0.029 + 0.872 * day);
+    // 云层压暗直射光，保留散射光；雨幕缩短能见距离，闪电瞬间提亮环境。
+    const { y: rain, z: flash, w: gloom } = storm.value;
+    mist.density *= 1 + 1.6 * rain;
+    mist.color.lerp(this.grey.setRGB(0.47, 0.52, 0.58).lerp(this.black.setRGB(0.17, 0.2, 0.24), gloom * gloom).multiplyScalar(0.02 + 0.98 * day), gloom * 0.94);
     const light = this.sunLight;
     light.target.position.copy(focus);
     light.position.copy(focus).addScaledVector(sunDir, 0.28);
     light.color
       .copy(this.dawnColor)
       .lerp(this.sunColor, T.MathUtils.lerp(T.MathUtils.smoothstep(sunHeight, 0.025, 0.42), 1, space));
-    light.intensity = T.MathUtils.lerp(3.05 * day, 3.15 * illum, space);
+    light.intensity = T.MathUtils.lerp(3.05 * day * (1 - 0.9 * gloom), 3.15 * illum, space);
     const shadow = light.shadow;
     const sc = shadow.camera;
     if (sc.right !== shadowRadius) {
@@ -260,9 +268,9 @@ export class EarthSystem {
       shadow.normalBias = shadowRadius * 0.00105;
     }
     this.fill.position.copy(this.up);
-    this.fill.intensity = T.MathUtils.lerp(0.21 + 0.55 * day, 0.19 + 0.11 * illum, space);
+    this.fill.intensity = T.MathUtils.lerp((0.21 + 0.55 * day) * (1 + 0.1 * gloom) + 3.4 * flash, 0.19 + 0.11 * illum, space);
     this.fill.groundColor.setHex(space > 0.5 ? 0x899eb8 : 0x847563);
-    this.scene.environmentIntensity = T.MathUtils.lerp(0.12 + 0.17 * day, 0.115 + 0.185 * illum, space);
+    this.scene.environmentIntensity = T.MathUtils.lerp((0.12 + 0.17 * day) * (1 - 0.42 * gloom), 0.115 + 0.185 * illum, space);
     this.scene.environmentRotation.setFromQuaternion(new T.Quaternion().setFromUnitVectors(polar, this.up));
   }
 }

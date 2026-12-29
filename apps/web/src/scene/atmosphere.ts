@@ -77,6 +77,7 @@ vec3 sky(vec3 d, float h, float mu, float sunHeight, float airHeight, float hori
     cloud+=vec3(.95,.31,.069)*dusk*(.19+facing);
     air=mix(air,cloud,density*.45);
   }
+  air=overcast(air,daylight);
   float band=exp(-hor/(.029+.19*fade));
   vec3 skyCol=deep + mix(air*max(fade,band),limb(airHeight,horizonSun),
         smoothstep(3.,36.,h)) + air*fade*smoothstep(3.,36.,h);
@@ -84,7 +85,7 @@ vec3 sky(vec3 d, float h, float mu, float sunHeight, float airHeight, float hori
   vec3 sunlight=mix(vec3(1.,.372,.11),vec3(1.,.922,.79),smoothstep(-.12,.2,sunHeight)+
     (1.-smoothstep(-.12,.2,sunHeight))*smoothstep(3.,58.,h));
   float disk=1.-smoothstep(.00435,.00494,length(d-sunDir));
-  skyCol+=sunlight*(glow*(.086+.91*fade)+disk*12.);
+  skyCol+=sunlight*(glow*(.086+.91*fade)+disk*12.)*pow(1.-storm.w,3.);
   return skyCol;
 }
 
@@ -148,7 +149,8 @@ vec3 surface(vec3 n,vec3 d,float dist,float sunHeight) {
   // 向地平线逐渐增加光学厚度，近地视角的远方被薄霾遮挡。
   col=mix(col,limb(0.,ndl),fres*.84);
   float fog=(1.-exp(-dist*.025))*(1.-smoothstep(0.,24.,altitude));
-  return mix(col,mix(vec3(.006,.012,.035),vec3(.489,.715,.92),smoothstep(-.185,.14,sunHeight)),fog);
+  float glow=smoothstep(-.185,.14,sunHeight);
+  return mix(col*(1.-.5*storm.w),overcast(mix(vec3(.006,.012,.035),vec3(.489,.715,.92),glow),glow),fog);
 }
 
 void main(){

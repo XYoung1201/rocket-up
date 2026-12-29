@@ -9,6 +9,7 @@ import { LIVERIES } from '../scene/livery';
 import type { World, ViewOptions } from '../scene/world';
 import { h, group, field, note, seg, chips, markChip, toggle, range, select, num, f, fmtDur } from './dom';
 import { Chart } from './chart';
+import { CLIMATE_NAMES, type ClimateMode } from './climate';
 import { COMP_COLORS } from './colors';
 
 interface Panel {
@@ -1371,21 +1372,27 @@ function viewPanel(world: World): Panel {
   const env = envPanel();
   const o = world.opts;
   const t = (k: keyof ViewOptions, label: string, sub = '') => toggle(label, sub, o[k], (v) => (o[k] = v));
-  const visual = () =>
-    h(
+  const visual = () => {
+    const climate = chips(Object.entries(CLIMATE_NAMES) as [ClimateMode, string][], world.climate.mode, (v) => {
+      world.climate.choose(v);
+      markChip(climate, v);
+    });
+    return h(
       'div',
       {},
       group(
         '场景',
-        t('clouds', '云雾与气流', '喷水、烟羽、热扰动和凝结云'),
+        t('clouds', '云雾与气流', '喷水、烟羽、天气、热扰动和凝结云'),
         t('shadows', '动态阴影'),
         t('bloom', '高光泛光'),
         t('digital', '数字地球'),
       ),
+      group('天气', climate, note('天气只改变画面和声音，不影响弹道和发射条件。')),
       group('轨迹', t('orbit', '预测轨道'), t('trail', '历史轨迹'), t('debris', '分离体与残骸')),
       group('辅助标记', t('labels', '屏幕标签'), t('vectors', '方向矢量'), t('axes', '本体坐标轴'), t('target', '目标姿态轮廓')),
       note('地球纹理由 <a href="' + import.meta.env.BASE_URL + 'textures/CREDITS.txt" target="_blank" rel="noopener">Solar System Scope · CC BY 4.0</a> 提供'),
     );
+  };
   const sound = () => {
     const p = deck.prefs;
     const picker = h('input', { type: 'file', accept: 'audio/*', multiple: true, hidden: true });

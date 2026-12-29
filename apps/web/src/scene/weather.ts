@@ -1,8 +1,20 @@
+import { Vector4 } from 'three';
+
+/** 阴雨状态，天空、地面、植被与云层共用：x 云量，y 降雨，z 闪电亮度，w 云底以下的昏暗程度。 */
+export const storm = { value: new Vector4() };
+export const STORM_GLSL = /* glsl */ `
+uniform vec4 storm;
+vec3 overcast(vec3 air,float day){
+  vec3 grey=mix(vec3(.006,.009,.016),mix(vec3(.47,.52,.58),vec3(.17,.2,.24),storm.w*storm.w),day);
+  return mix(air,grey+storm.z*vec3(.3,.37,.52),max(storm.w*.94,storm.z*.4));
+}`;
+
 /** 对流层局部碎积云。采样点先转回地固系，随上升、俯仰和地球自转产生正确视差。 */
 export const WEATHER_GLSL = /* glsl */ `
 precision highp sampler3D;
 uniform sampler3D clouds3D;
 uniform bool weather;
+${STORM_GLSL}
 
 // 直接与内外两层球面相交。相机穿越积云时，水平视线也有有限的积分区间。
 vec2 layerSegment(float mu,float h,float limit){
@@ -24,7 +36,7 @@ float cloudProfile(vec3 p,float h,float width){
   // 以每步覆盖的体素数选 mip 层，低仰角远云和近距离云缘不会共用同一频带。
   float area=max(.01,width*6.34);
   vec2 f=textureLod(clouds3D,p,max(0.,log2(area))).rg;
-  float field=f.r*.674+f.g*.326;
+  float field=f.r*.674+f.g*.326+storm.x*.2;
   float base=smoothstep(1.735,2.088,h);
   float cap=1.-smoothstep(2.114,3.31,h);
   float shape=base*cap;
@@ -95,7 +107,9 @@ vec4 cloudLayer(vec3 d,float mu,float sunHeight,vec2 span) {
       float light=clamp(.692+.49*(amount-shade)+.48*clamp(h-2.,0.,1.),.173,1.051)*exp(-1.91*shade-2.12*deepShade);
       float scatter=mix(0.566,1.18,smoothstep(1.732,2.761,h));
       vec3 tint=sky*(1.-0.734+.94*0.734*scatter)+direct*(light+.147*scatter)*(1.+.63*forward);
-      tint=mix(tint,haze,(1.-exp(-t*.022))*.75);
+      tint*=1.-.72*storm.w*(.55+.45*amount);
+      tint+=storm.z*vec3(.5,.62,.95)*(.3+scatter);
+      tint=mix(tint,overcast(haze,day),(1.-exp(-t*.022))*.75);
       float alpha=1.-exp(-amount*stepLength*4.08*smoothstep(.011,.136,abs(mu)+.12*smoothstep(1.,1.79,altitude))*(1.-smoothstep(27.,66.,t)));
       sum+=vec4(tint,1.)*(1.-sum.a)*alpha;
     }

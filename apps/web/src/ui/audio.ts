@@ -254,6 +254,51 @@ export class SoundDeck {
     this.engine(loud);
   }
 
+  private beds: { gain: GainNode; level: number }[] = [];
+  /** 雨声与风声：同一段白噪声经不同滤波循环播放。 */
+  climate(rain: number, wind: number) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    if (!this.beds.length) {
+      if (rain < 0.02 && wind < 0.02) return;
+      const buf = ctx.createBuffer(1, ctx.sampleRate * 3, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      for (const [type, freq, q] of [
+        ['bandpass', 2600, 0.4],
+        ['bandpass', 260, 0.9],
+      ] as [BiquadFilterType, number, number][]) {
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        const filter = ctx.createBiquadFilter();
+        filter.type = type;
+        filter.frequency.value = freq;
+        filter.Q.value = q;
+        const gain = ctx.createGain();
+        gain.gain.value = 0;
+        src.connect(filter).connect(gain).connect(this.sfxBus!);
+        src.start();
+        this.beds.push({ gain, level: 0 });
+      }
+    }
+    [rain * 0.1, wind * 0.3 * (0.75 + 0.25 * Math.sin(ctx.currentTime * 0.9))].forEach((v, i) => {
+      const bed = this.beds[i];
+      if (Math.abs(v - bed.level) < 0.002) return;
+      bed.level = v;
+      bed.gain.gain.setTargetAtTime(v, ctx.currentTime, 0.4);
+    });
+  }
+  /** 雷声按距离延迟，越远越低沉、越绵长。 */
+  thunder(distance: number, strength: number) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    const t = ctx.currentTime + distance / 340;
+    const far = Math.min(1, distance / 5000);
+    if (far < 0.25) this.burst(t, 0.35, 'highpass', 900, 0.5 * strength);
+    for (let i = 0; i < 4; i++) this.burst(t + i * (0.2 + 0.5 * Math.random()), 1.6 + 1.6 * far, 'lowpass', 260 - 150 * far - i * 15, (1.7 - far) * strength * 0.8 ** i);
+  }
+
   private coreSpeed = 0;
   private lastHiss = 0;
   /** 冷气姿控喷嘴：短促的高频气流声。 */
