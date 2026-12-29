@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { FramePipeline } from './pipeline';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Telemetry, Vec3, DebrisSnap } from '@rocket-up/core';
-import { eciToEcef, norm } from '@rocket-up/core';
+import { DEG, eciToEcef, geodeticToEcef, norm } from '@rocket-up/core';
 import { store, lerpV, slerpQ, hermiteR } from '../net';
 import { EarthSystem, cameraAltitude, planetOccludes, R as RE } from './earth';
 import { RocketModel } from './rocket';
@@ -19,6 +19,7 @@ import { FlightTrail } from './history';
 import { ExhaustTrail } from './wake';
 import { releaseGas } from './release';
 import { CompanionLayer } from './companions';
+import { ReturningCore } from './returning';
 
 export type { CamMode } from './camera';
 export interface ViewOptions {
@@ -62,6 +63,8 @@ export class World extends FlightCamera {
   };
   private orbitLine: THREE.Line;
   private companions = new CompanionLayer();
+  readonly core: ReturningCore;
+  private coreTrail: THREE.Line<FlightTrail>;
   private ascentTrail: THREE.Line<FlightTrail>;
   private orbitTrail: THREE.Line<FlightTrail>;
   private clouds = new LaunchCloudPass();
@@ -104,6 +107,7 @@ export class World extends FlightCamera {
     studio.dispose();
     pm.dispose();
     this.scene.add(this.rocket.root, this.satGhost, this.engineLight);
+    this.core = new ReturningCore(this.scene);
     this.satGhost.visible = false;
     this.rocket.root.scale.setScalar(KM);
     const lineMat = (color: number, opacity: number) =>
@@ -111,9 +115,10 @@ export class World extends FlightCamera {
     this.orbitLine = new THREE.Line(new THREE.BufferGeometry(), lineMat(0x4ef2ff, 0.86));
     this.ascentTrail = new THREE.Line(new FlightTrail(32768, 0.095), lineMat(0xffb15a, 0.91));
     this.orbitTrail = new THREE.Line(new FlightTrail(1500, 15), lineMat(0x9b8cff, 0.64));
-    for (const l of [this.orbitLine, this.ascentTrail, this.orbitTrail]) l.frustumCulled = false;
+    this.coreTrail = new THREE.Line(new FlightTrail(8192, 0.095), lineMat(0x6cdbb1, 0.9));
+    for (const l of [this.orbitLine, this.ascentTrail, this.orbitTrail, this.coreTrail]) l.frustumCulled = false;
     this.scene.add(this.orbitLine, this.orbitTrail, this.companions.group);
-    this.earth.group.add(this.ascentTrail, this.exhaustTrail.mesh);
+    this.earth.group.add(this.ascentTrail, this.coreTrail, this.exhaustTrail.mesh);
   }
 
   private fitCanvas() {
@@ -149,6 +154,7 @@ export class World extends FlightCamera {
       if (d.gas) disposeModels(d.gas);
     });
     this.debris.clear();
+    this.core.release(this.rocket);
     // 仅更改时刻、目标轨道、环境或复位任务时，复用已上传的部件与贴图。
     const geometryKey = JSON.stringify([site, store.config!.siteId, g]);
     if (!this.sat || !this.site || this.assemblyKey !== geometryKey) {
@@ -200,6 +206,7 @@ export class World extends FlightCamera {
     this.sat.root.rotation.set(0, 0, Math.PI / 2);
     this.satGhost.visible = false;
     this.ascentTrail.geometry.reset();
+    this.coreTrail.geometry.reset();
     this.exhaustTrail.reset();
     this.orbitTrail.geometry.reset();
     this.previousTime = null;
@@ -247,7 +254,31 @@ export class World extends FlightCamera {
             sada: THREE.MathUtils.lerp(a.sat.sada, b.sat.sada, f),
           }
         : tm.sat;
-    const focus: Vec3 = this.mode === 'orbit' ? [0, 0, 0] : (S?.r ?? R?.r ?? [0, 0, 0]);
+    const C =
+      b.recovery?.active && a.recovery?.active
+        ? {
+            ...tm.recovery!,
+            r: hermiteR(a.recovery.r, a.recovery.v, b.recovery.r, b.recovery.v, b.t - a.t, f),
+            q: slerpQ(a.recovery.q, b.recovery.q, f),
+            v: lerpV(a.recovery.v, b.recovery.v, f),
+            alt: THREE.MathUtils.lerp(a.recovery.alt, b.recovery.alt, f),
+            throttle: THREE.MathUtils.lerp(a.recovery.throttle, b.recovery.throttle, f),
+            grid: THREE.MathUtils.lerp(a.recovery.grid, b.recovery.grid, f),
+            legs: THREE.MathUtils.lerp(a.recovery.legs, b.recovery.legs, f),
+            gridDefl: tm.recovery!.gridDefl.map((_, i) => THREE.MathUtils.lerp(a.recovery!.gridDefl[i], b.recovery!.gridDefl[i], f)),
+          }
+        : tm.recovery;
+    if (this.core.prepare(C)) this.cold = true;
+    const recovery = this.mode === 'core' || this.mode === 'landing';
+    if (recovery && !(C && (C.active || this.mode === 'landing'))) this.setMode(S ? 'sat' : 'pad');
+    const focus: Vec3 =
+      this.mode === 'orbit'
+        ? [0, 0, 0]
+        : this.mode === 'core'
+          ? C!.r
+          : this.mode === 'landing'
+            ? siteEci(C!.site, gmst)
+            : (S?.r ?? R?.r ?? [0, 0, 0]);
     const center = eciToScene([0, 0, 0], focus);
     const sunDir = eciDir(tm.sunEci).normalize();
     const rk = this.rocket;
@@ -323,10 +354,24 @@ export class World extends FlightCamera {
       this.orbitPivot = null;
       this.orbitDist = Math.max(this.orbitDist, RE * 1.2);
     }
-    this.follow(this.site, rk, sat, R, S, center, dtReal, t, delta, age('booster'), age('fairing'));
+    if (this.mode === 'core' || this.mode === 'landing') {
+      this.followCore(C!, this.core, rk, focus, center, gmst, dtReal);
+      // 上升段主箭已在数百公里外，近景的装配体积和尾迹都不参与本机位。
+      this.satGhost.visible = false;
+    } else this.follow(this.site, rk, sat, R, S, center, dtReal, t, delta, age('booster'), age('fairing'));
     this.fitCanvas();
-    this.site.setRange(this.camera);
+    // 两块近景地皮各自铺到十几公里外，只保留离镜头近的一块，避免远端互相叠出折面。
+    const pads = this.site.frame.position;
+    const landing = this.core.site?.frame.position;
+    const atLanding = !!landing && this.camera.position.distanceTo(landing) < this.camera.position.distanceTo(pads);
+    this.site.setRange(this.camera, !atLanding);
     const camAlt = cameraAltitude(this.camera.position, center);
+    if (C)
+      this.core.update(
+        C, rk, focus, center, gmst, t, t + this.idle, sunDir,
+        store.running ? Math.min(dtReal, 0.05) * THREE.MathUtils.clamp(store.warp, 0.25, 4) : 0,
+        this.camera, this.mode !== 'orbit' && this.mode !== 'solar', atLanding, null, 0,
+      );
     this.updateDebris(tm.debris, b, a, f, focus, t);
     const fixed = R ? ecefScene(eciToEcef(R.r, gmst)) : null;
     this.exhaustTrail.update(
@@ -342,11 +387,12 @@ export class World extends FlightCamera {
       this.camera.position.distanceTo(rk.root.position),
       this.opts.clouds && this.mode !== 'orbit',
     );
+    if (C?.active && !C.landed) this.coreTrail.geometry.append(ecefScene(eciToEcef(C.r, gmst)));
     this.updatePaths(center, fixed, S?.r ?? null, tm);
     this.companions.update(tm.companions ?? [], center, this.camera, performance.now(), this.mode === 'orbit' || this.mode === 'wide' || this.mode === 'sat', this.opts.orbit && this.mode === 'orbit');
     const close = this.camera.position.distanceTo(this.focusPos) < 0.52;
-    if (this.mode !== 'orbit' && (clean || close || this.mode === 'wide')) {
-      this.orbitLine.visible = this.orbitTrail.visible = this.ascentTrail.visible = false;
+    if (this.mode !== 'orbit' && (clean || close || recovery || this.mode === 'wide')) {
+      this.orbitLine.visible = this.orbitTrail.visible = this.ascentTrail.visible = this.coreTrail.visible = false;
     }
     const shadowRadius =
       S?.deploy !== undefined ? Math.max(0.004, sat.wingLen * 0.0015) : Math.min(0.09, (rk.height * 0.88 + 10) * KM);
@@ -370,8 +416,9 @@ export class World extends FlightCamera {
     const bloom = this.pipeline.bloom;
     bloom.enabled = this.opts.bloom;
     bloom.threshold = 1.64;
-    const flare = R?.engineOn && this.mode !== 'orbit' && this.mode !== 'sat' ? R.throttle * (1 - ease(camAlt, 15, 67)) : 0;
-    const amber = flare * (R && rk.geom.stages[R.stage].fuel === 'hydrolox' && !R.boostersBurning ? 0 : 1);
+    const burner = recovery ? (C?.engineOn ? C.throttle * 0.6 : 0) : R?.engineOn && this.mode !== 'orbit' && this.mode !== 'sat' ? R.throttle : 0;
+    const flare = burner * (1 - ease(camAlt, 15, 67));
+    const amber = flare * (R && !recovery && rk.geom.stages[R.stage].fuel === 'hydrolox' && !R.boostersBurning ? 0 : 1);
     for (const tint of bloom.bloomTintColors) tint.set(1, 1 - 0.39 * amber, 1 - 0.81 * amber);
     bloom.strength = (this.mode === 'engine' ? 0.164 : 0.267) - 0.04 * ease(camAlt, 13, 85);
     this.renderer.toneMappingExposure =
@@ -452,6 +499,7 @@ export class World extends FlightCamera {
       this.ascentTrail.geometry.append(rr);
     }
     this.ascentTrail.visible = this.opts.trail && this.ascentTrail.geometry.drawRange.count > 2;
+    this.coreTrail.visible = this.opts.trail && this.coreTrail.geometry.drawRange.count > 2;
     if (sr) this.orbitTrail.geometry.append(eciDir(sr).multiplyScalar(KM));
     this.orbitTrail.position.copy(center);
     this.orbitTrail.visible = this.opts.trail && this.orbitTrail.geometry.drawRange.count > 2;
@@ -483,6 +531,11 @@ export class World extends FlightCamera {
     } else if (this.opts.labels && !document.body.classList.contains('ui-hidden')) {
       if (tm.rocket && this.mode === 'orbit')
         want.set('rocket', { text: '运载火箭', pos: this.rocket.root.position.clone(), cls: '' });
+      const C = tm.recovery;
+      if (C?.active && (this.mode === 'orbit' || (this.mode === 'landing' && this.camera.position.distanceTo(this.core.root.position) > 4)) && !C.landed)
+        want.set('core', { text: '芯一级', pos: this.core.root.position.clone(), cls: 'core' });
+      if (C && this.core.site && this.mode === 'orbit')
+        want.set('lz', { text: C.site.label, pos: this.core.site.frame.position.clone(), cls: 'station' });
       if (this.mode === 'orbit' && (tm.transfer?.kind === 'moon' || this.camera.position.distanceTo(center) > 60000))
         want.set('moon', { text: '月球', pos: this.earth.moon.position.clone(), cls: '' });
       if (tm.sat && this.sat && (this.mode === 'orbit' || this.camera.position.distanceTo(this.sat.root.position) > 2))
@@ -549,6 +602,13 @@ export class World extends FlightCamera {
       placed.push(new THREE.Vector2(x, y));
     }
   }
+}
+
+function siteEci(s: { lat: number; lon: number; alt: number }, gmst: number): Vec3 {
+  const [x, y, z] = geodeticToEcef(s.lat * DEG, s.lon * DEG, s.alt);
+  const c = Math.cos(gmst),
+    k = Math.sin(gmst);
+  return [c * x - k * y, k * x + c * y, z];
 }
 
 function debrisName(d: DebrisSnap) {

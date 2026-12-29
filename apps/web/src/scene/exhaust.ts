@@ -5,11 +5,13 @@ import { noiseMap, flowTexture } from './noise';
 const vertexShader = /* glsl */ `
 #include <common>
 #include <logdepthbuf_pars_vertex>
-uniform float radius, extent, spread;
+uniform float radius, extent, spread, cut;
 varying vec3 point, eye;
 void main(){
   // 只光栅化羽流的外包圆台。局部坐标以出口半径为单位，+Y 指向燃烧室。
+  // cut 为触地截断的比例：只裁掉地面以下的部分，截面内的亮度分布不变。
   point = position;
+  point.y *= cut;
   point.xz *= 1.56 - point.y * spread * 1.54;
   point.y *= extent;
   eye = inverse(modelViewMatrix)[3].xyz / radius;
@@ -19,7 +21,7 @@ void main(){
 
 const fragmentShader = /* glsl */ `
 #include <logdepthbuf_pars_fragment>
-uniform float extent, spread, power, vacuum, time, solid, seed, clean;
+uniform float extent, spread, cut, power, vacuum, time, solid, seed, clean;
 uniform sampler2D noiseMap;
 uniform highp sampler3D vortices;
 uniform float flash;
@@ -34,7 +36,7 @@ void main(){
   float a = dot(rd.xz, rd.xz) - k*k*rd.y*rd.y;
   float b = dot(point.xz, rd.xz) + (1.56 - k*point.y) * k * rd.y;
   float c = dot(point.xz, point.xz) - pow(1.56-k*point.y, 2.);
-  float dist = rd.y > 0.0 ? -point.y/max(rd.y,1.e-5) : (extent+point.y)/max(-rd.y,1.e-5);
+  float dist = rd.y > 0.0 ? -point.y/max(rd.y,1.e-5) : (extent*cut+point.y)/max(-rd.y,1.e-5);
   float disc = b*b-a*c;
   if(disc>0. && abs(a)>1.e-5){
     float side = (-b+sqrt(disc))/a;
@@ -58,7 +60,8 @@ void main(){
     float grow=smoothstep(.03,5.9,y);
     float mixZone=smoothstep(.0,.233,t);
     float fringe=smoothstep(.32,.91,length(q));
-    float shear=clamp((.21*grow+.83*mixZone)*(1.+.54*flash),0.,1.);
+    // 真空中没有空气可卷吸，剪切层几乎消失，羽流平滑地膨胀变淡。
+    float shear=clamp((.21*grow+.83*mixZone)*(1.+.54*flash)*(1.-.8*vacuum*vacuum),0.,1.);
     vec3 uv=vec3(q*.154,axial*.38-time*speed*.755)+vec3(seed,.617*seed,-seed);
     vec2 gas=textureLod(vortices,uv,0.).rg-.5;
     vec2 eddy=textureLod(vortices,uv*2.81+vec3(gas.yx*.235,time*speed+.61),0.).rg-.5;
@@ -95,7 +98,7 @@ void main(){
     float alpha=1.-exp(-tau);
     float temperature=clamp(.48*hot+.23*cell+.666*burn-.64*smoothstep(.41,1.02,r)
       +.59*gas.r+.34*grain.r+.87*shred*shear-.096*vacuum-.146*flash,0.,1.);
-    vec3 ember=flame*vec3(1.,.555,.076);
+    vec3 ember=flame*mix(vec3(1.,.555,.076),vec3(.93,.74,.52),vacuum*vacuum);
     vec3 whiteHot=mix(core,vec3(1.,.922,.799),.72);
     vec3 amber=mix(ember,whiteHot,smoothstep(.237,1.,temperature));
     vec3 tint=mix(amber,mix(flame,core,temperature),clean);
@@ -123,6 +126,7 @@ export class Exhaust {
       uniforms: {
         radius: { value: radius },
         extent: { value: 1 },
+        cut: { value: 1 },
         spread: { value: 1 },
         power: { value: 0 },
         vacuum: { value: 0 },
@@ -153,9 +157,10 @@ export class Exhaust {
     this.mesh.renderOrder = 1;
   }
 
-  update(power: number, vacuum: number, t: number, age = Infinity) {
+  /** clearance 为喷口沿轴线到地面的距离 m，尾焰在此截断。返回触地强度 0..1。 */
+  update(power: number, vacuum: number, t: number, age = Infinity, clearance = Infinity) {
     this.mesh.visible = power > 0.002;
-    if (!this.mesh.visible) return;
+    if (!this.mesh.visible) return 0;
     const u = this.mesh.material.uniforms;
     const ignited = age - 0.025 * ((u.seed.value * 2.017) % 1);
     const rise = ease(ignited, 0, 0.048);
@@ -166,8 +171,11 @@ export class Exhaust {
     u.flash.value = flash;
     u.time.value = t % 4096;
     const full = this.ratio * (0.14 + 0.86 * Math.sqrt(power)) * (1 + vacuum * 0.42) * ripple;
+    const ground = clearance / u.radius.value;
     u.extent.value = Math.max(0.01, Math.min(full, (Math.max(0, ignited) * 1210) / u.radius.value));
+    u.cut.value = Math.max(0.002, Math.min(1, ground / u.extent.value));
     u.spread.value = ((4.43 + u.solid.value * 3.24 + vacuum * 13.4) * u.extent.value) / full;
     u.vacuum.value = vacuum;
+    return rise * Math.max(0, 1 - ground / full);
   }
 }

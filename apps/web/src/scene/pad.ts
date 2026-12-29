@@ -115,9 +115,9 @@ export class LaunchSite {
     this.effects.update(t, clock, day, enabled);
     if (lift < 6000) this.apron.update(t, day, sun, this.enu, thrust / (1 + Math.pow(lift / 79, 2)), enabled);
   }
-  setRange(camera: T.Camera) {
+  setRange(camera: T.Camera, near = true) {
     const d = camera.position.distanceTo(this.frame.position);
-    this.frame.visible = d < 19;
+    this.frame.visible = near && d < 19;
     this.ground.material.uniforms.fade.value = 1 - ease(d, 6, 19);
     this.station.visible = d < 5;
   }

@@ -33,7 +33,7 @@ function placeSkip() {
   else locationTitle.append(jump);
 }
 placeSkip();
-const keys: CamMode[] = ['pad', 'chase', 'sat', 'orbit', 'engine', 'wide', 'solar'];
+const keys: CamMode[] = ['pad', 'chase', 'sat', 'orbit', 'engine', 'wide', 'solar', 'core', 'landing'];
 
 function toggleBrief(on: boolean) {
   body.classList.toggle('brief-open', on);
@@ -56,7 +56,7 @@ function setClean(on: boolean) {
 }
 function choose(mode: CamMode) {
   const btn = document.querySelector<HTMLButtonElement>('[data-cam="' + mode + '"]');
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || btn.hidden) return;
   if (body.classList.contains('big-dock')) data.show('');
   world.setMode(mode);
   if (compact.matches) closeTools();
@@ -72,7 +72,8 @@ function updateCameras() {
       b.classList.toggle('on', pressed);
       b.setAttribute('aria-pressed', String(pressed));
     }
-    b.disabled = (key === 'pad' && (tm.t >= 11.5 || !!tm.sat)) || (key === 'chase' && !!tm.sat);
+    b.disabled = (key === 'pad' && (tm.t >= 11.5 || !!tm.sat)) || (key === 'chase' && !!tm.sat) || (key === 'core' && !tm.recovery?.active);
+    if (key === 'core' || key === 'landing') b.hidden = cameraSelect.options[i].hidden = !tm.recovery;
     cameraSelect.options[i].disabled = b.disabled;
     if (pressed && cameraSelect.value !== key) {
       cameraSelect.value = key!;

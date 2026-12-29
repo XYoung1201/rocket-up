@@ -1,13 +1,14 @@
 import * as T from 'three';
-import type { RocketSnap, SatSnap } from '@rocket-up/core';
+import type { RecoverySnap, RocketSnap, SatSnap, Vec3 } from '@rocket-up/core';
 import type { LaunchSite } from './pad';
 import type { RocketModel } from './rocket';
 import type { SatelliteModel } from './satellite';
-import { KM, eciDir } from './util';
+import type { ReturningCore } from './returning';
+import { KM, bodyQuat, eciDir, eciToScene } from './util';
 import { R } from './earth';
 import { ease } from './kinematics';
 
-export type CamMode = 'pad' | 'chase' | 'orbit' | 'sat' | 'engine' | 'wide' | 'solar';
+export type CamMode = 'pad' | 'chase' | 'orbit' | 'sat' | 'engine' | 'wide' | 'solar' | 'core' | 'landing';
 
 const clamp = T.MathUtils.clamp;
 const lerp = T.MathUtils.lerp;
@@ -39,6 +40,7 @@ export class FlightCamera {
   /** 轨道视角的环绕中心（默认地心；地月转移近月段切到月心） */
   orbitPivot: { pos: T.Vector3; radius: number } | null = null;
   private orbitStart = true;
+  private coreBurn = 0;
   protected manual = false;
   private transfer: { t: number; offset: T.Vector3; dir: T.Vector3; distance: number } | null = null;
   private zoom = 1;
@@ -136,6 +138,12 @@ export class FlightCamera {
     } else if (m === 'engine') {
       this.az = 0.83;
       this.el = -0.34;
+    } else if (m === 'core') {
+      this.az = 2.35;
+      this.el = 0.2;
+    } else if (m === 'landing') {
+      this.az = 2.5;
+      this.el = 0.075;
     } else if (m === 'wide') {
       this.az = 1.77;
       this.el = 0.214;
@@ -147,7 +155,7 @@ export class FlightCamera {
 
   /** 以载荷为参考保存分离前一帧的构图；切换浮动原点时不在 ECI 里追赶卫星。 */
   protected releasePayload(sat: SatelliteModel, t: number) {
-    if (this.mode === 'orbit' || this.mode === 'sat' || this.mode === 'solar') return;
+    if (!['pad', 'chase', 'engine', 'wide'].includes(this.mode)) return;
     const offset = this.focusPos.clone().sub(sat.root.getWorldPosition(new T.Vector3()));
     const line = this.camera.position.clone().sub(this.focusPos);
     const distance = line.length();
@@ -174,6 +182,68 @@ export class FlightCamera {
     this.fitted = true;
     const f = this.viewFrame;
     return { dx: (w - f.x - f.z) * 0.5, dy: (h - f.y - f.w) * 0.5, width: f.z - f.x, height: f.w - f.y };
+  }
+
+  /** 芯一级跟拍与着陆场长焦机位。方位以当地正北为零，返场掉头时画面不跟着翻转。 */
+  protected followCore(
+    C: RecoverySnap,
+    core: ReturningCore,
+    rocket: RocketModel,
+    focus: Vec3,
+    center: T.Vector3,
+    gmst: number,
+    dt: number,
+  ) {
+    const cam = this.camera;
+    const frame = this.aperture(dt);
+    const H = (rocket.stageTop[0] - rocket.stageBase[0]) * KM;
+    const base = eciToScene(C.r, focus);
+    const axis = new T.Vector3(1, 0, 0).applyQuaternion(bodyQuat(C.q));
+    const middle = base.clone().addScaledVector(axis, H * 0.5);
+    const site = core.site!;
+    site.place(center, gmst);
+    const pad = site.frame.position;
+    const up = (this.mode === 'core' ? base : pad).clone().sub(center).normalize();
+    const north = new T.Vector3(0, 1, 0).addScaledVector(up, -up.y).normalize();
+    const east = new T.Vector3().crossVectors(north, up);
+    const dir = north
+      .clone()
+      .multiplyScalar(Math.cos(this.el) * Math.cos(this.az))
+      .addScaledVector(east, Math.cos(this.el) * Math.sin(this.az))
+      .addScaledVector(up, Math.sin(this.el));
+    const height = Math.max(0, C.alt - C.site.alt) * KM;
+    const target = new T.Vector3();
+    let tangent = Math.tan(T.MathUtils.degToRad(22));
+    if (this.mode === 'core') {
+      // 点火时尾焰占去箭体后方一大段画面，视线中心随之后移。
+      const burn = C.engineOn ? 1 : 0;
+      this.coreBurn += (burn - this.coreBurn) * (1 - Math.exp(-dt * 1.6));
+      const near = 1 - ease(height, 0.05, 0.9);
+      target.copy(middle).addScaledVector(axis, (this.pan - 0.2 * this.coreBurn * (1 - near)) * H);
+      target.addScaledVector(up, -0.12 * H * near);
+      const d = H * (1.72 + 0.42 * this.coreBurn * (1 - near) + 0.3 * near) * this.zoom;
+      cam.position.copy(target).addScaledVector(dir, d);
+    } else {
+      // 摄影车固定在场坪边缘。远处用长焦压住箭体，进近后逐渐拉开，把场坪收进画面。
+      const range = 0.27 * Math.max(0.25, Math.min(4, this.zoom));
+      cam.position.copy(pad).addScaledVector(dir, range).addScaledVector(up, 0.004);
+      site.clampCameraAboveGround(cam.position);
+      const track = C.active ? 1 - ease(height, 34, 62) : 0;
+      const ground = pad.clone().addScaledVector(up, H * (0.62 + this.pan));
+      const line = ground.clone().sub(cam.position).normalize();
+      const aim = middle.clone().sub(cam.position);
+      const far = aim.length();
+      line.lerp(aim.normalize(), track * ease(height, 0.0, 0.12) * 0.86 + track * 0.14).normalize();
+      target.copy(cam.position).addScaledVector(line, lerp(range, far, track));
+      // 从下方仰视时箭体被透视压短，按投影长度取景。
+      const along = Math.abs(axis.dot(line));
+      const tele = Math.max(H * (0.24 + 0.78 * Math.sqrt(Math.max(0, 1 - along * along))), far * 0.0022) / far;
+      const open = (H * 0.86) / range;
+      tangent = lerp(open, Math.min(open, tele * this.zoom), track * ease(height, 0.03, 0.7));
+    }
+    if (this.mode === 'core') site.clampCameraAboveGround(cam.position);
+    cam.up.copy(up);
+    this.aim(target, tangent, Math.min(frame.height, frame.width * 1.05), frame);
   }
 
   protected follow(
@@ -359,6 +429,11 @@ export class FlightCamera {
         cam.position.copy(site.enu.localToWorld(minY));
       }
     }
+    this.aim(target, tangent, viewHeight, frame);
+  }
+
+  private aim(target: T.Vector3, tangent: number, viewHeight: number, frame: { dx: number; dy: number }) {
+    const cam = this.camera;
     this.focusPos.copy(target);
     cam.lookAt(target);
     cam.near = clamp(cam.position.distanceTo(target) * 0.0005, 0.000015, 0.8);

@@ -6,6 +6,7 @@ import { engineLayout } from './kinematics';
 import { Exhaust } from './exhaust';
 import { paint } from './livery';
 import { releaseGas } from './release';
+import { RecoveryRig } from './recoveryHardware';
 
 type Stage = VehicleGeometry['stages'][number];
 type Motor = Stage | NonNullable<VehicleGeometry['boosters']>;
@@ -120,6 +121,8 @@ export class RocketModel {
   payloadCenter = 0;
   fairingBase = 0;
   geom!: VehicleGeometry;
+  /** 可回收芯一级的栅格舵、支腿与冷气姿控 */
+  rig: RecoveryRig | null = null;
   private materials = finishes();
   private centers = new Map<T.Group, T.Vector3>();
 
@@ -135,6 +138,7 @@ export class RocketModel {
     this.boosters = [];
     this.fairing = [];
     this.plumes = [];
+    this.rig = null;
     this.stageBase = [];
     this.stageTop = [];
     this.centers.clear();
@@ -154,7 +158,8 @@ export class RocketModel {
       });
       hw.cyl(skin, [0, (L + h) / 2, 0], r, L - h, 80, r, true);
       tankDetail(hw, m, r, h, L - h, false, s.solid);
-      if (!i && !g.boosters) stabilizers(hw, m, r, h * 0.7);
+      const moving = new T.Group();
+      if (!i && !g.boosters && !g.recovery) stabilizers(hw, m, r, h * 0.7);
       const jets = this.engines(hw, s, i, r, h, 0);
 
       // 级间外壳属于下一级，变径段在上一级喷管外收口。
@@ -177,6 +182,7 @@ export class RocketModel {
           for (const j of [-1, 0, 1])
             hw.box(m.steel, radial(a, (r + r2) / 2 + 0.052, L + h2 * (0.5 + 0.046 * j)), [r * 0.28, 0.037, 0.032], a);
         }
+        if (!i && g.recovery) this.rig = new RecoveryRig(moving, hw, r, r2, L, h2);
       }
       hw.cyl(m.carbon, [0, L - 0.057, 0], r - 0.018, 0.11, 64);
       hw.add(new T.SphereGeometry(r * 0.9, 40, 10, 0, TAU, 0, Math.PI / 2), m.steel, [0, L - 0.01, 0]).scale.y = 0.21;
@@ -202,7 +208,7 @@ export class RocketModel {
       this.centers.set(group, new T.Vector3(0, y + top / 2, 0));
       this.inner.add(group);
       this.stages.push(group);
-      group.add(...jets);
+      group.add(...jets, moving);
       y += L + 0.3;
     }
     if (g.boosters) this.buildBoosters(g.boosters);
