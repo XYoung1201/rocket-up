@@ -6,6 +6,7 @@ import type { Telemetry, SatSnap } from '@rocket-up/core';
 import { lvlhMatrix, qToMat, qFromMat, qToEuler321, transpose, mulMM, RAD, ATT_MODE_NAMES } from '@rocket-up/core';
 import { store } from '../net';
 import { h, kvGrid, bar, f, fmtDur } from './dom';
+import { recoveryPhase } from './status';
 
 type Tab = { id: string; label: string; el: HTMLElement; update: (tm: Telemetry) => void };
 
@@ -18,7 +19,7 @@ export class TelemetryCard {
   private remembered: Record<string, string> = {};
 
   update(tm: Telemetry) {
-    const key = tm.sat ? 'orbit' : 'ascent';
+    const key = (tm.sat ? 'orbit' : 'ascent') + (tm.recovery?.active ? '+' : '');
     if (key !== this.groupKey) this.buildGroup(key);
     this.tabs.find((t) => t.id === this.cur)?.update(tm);
   }
@@ -26,14 +27,16 @@ export class TelemetryCard {
   private buildGroup(key: string) {
     this.groupKey = key;
     this.tabs =
-      key === 'orbit' ? [tabOrbit(), tabAttitude(), tabActuators(), tabPower()] : [tabFlight(), tabProp(), tabGuidance()];
+      key.startsWith('orbit') ? [tabOrbit(), tabAttitude(), tabActuators(), tabPower()] : [tabFlight(), tabProp(), tabGuidance()];
+    if (key.endsWith('+')) this.tabs.push(tabCore());
+    const keep = this.tabs.some((t) => t.id === this.cur) ? this.cur : undefined;
     this.tabsEl.innerHTML = '';
     for (const t of this.tabs) {
       const b = h('button', { text: t.label, 'data-t': t.id });
       b.addEventListener('click', () => this.show(t.id));
       this.tabsEl.append(b);
     }
-    this.show(this.remembered[key] ?? this.tabs[0].id);
+    this.show(keep ?? this.remembered[key] ?? this.tabs[0].id);
   }
 
   show(id: string) {
@@ -187,6 +190,50 @@ function tabGuidance(): Tab {
         ? `预规划：程序转弯 <b>${f(p.kickDeg, 2)}°</b>，预计 T+${f(p.insertionT, 0)} s 入轨，末级余量 <b>${f(p.propMargin, 0)} kg</b>`
         : '等待弹道规划…';
       if (plan.innerHTML !== html) plan.innerHTML = html;
+    },
+  };
+}
+
+/** 芯一级回收：阶段、离地高度、落点距离、推进剂与活动部件状态。 */
+function tabCore(): Tab {
+  const kv = kvGrid([
+    { k: 'phase', label: '回收阶段' },
+    { k: 'alt', label: '离地高度', unit: 'km' },
+    { k: 'v', label: '相对速度', unit: 'm/s' },
+    { k: 'd', label: '距着陆点', unit: 'km' },
+    { k: 'dr', label: '航程', unit: 'km' },
+    { k: 'eng', label: '工作发动机', unit: '台' },
+    { k: 'thr', label: '节流', unit: '%' },
+    { k: 'grid', label: '栅格舵最大偏角', unit: '°' },
+    { k: 'site', label: '着陆点', wide: true },
+  ]);
+  const prop = bar('hot');
+  const pills = h('div', { class: 'pills' });
+  return {
+    id: 'core',
+    label: '芯一级',
+    el: h('div', {}, kv.el, h('div', { class: 'sub', text: '剩余推进剂' }), prop.el, pills),
+    update(tm) {
+      const C = tm.recovery;
+      if (!C) return;
+      kv.set('phase', recoveryPhase(C), C.failed ? 'bad' : C.landed ? 'good' : '');
+      kv.set('alt', f(Math.max(0, C.alt - C.site.alt) / 1000, 2));
+      kv.set('v', f(C.speed, 1));
+      kv.set('d', f(C.distanceToSite / 1000, 2));
+      kv.set('dr', f(C.downrange, 1));
+      kv.set('eng', String(C.engineOn ? C.enginesOn : 0));
+      kv.set('thr', C.engineOn ? f(C.throttle * 100, 0) : '0');
+      kv.set('grid', f(Math.max(0, ...C.gridDefl.map(Math.abs)) * RAD, 1));
+      kv.set('site', `${C.site.label} · ${f(C.site.lat, 2)}°, ${f(C.site.lon, 2)}°`);
+      prop.set(C.prop / Math.max(1, C.prop0), `${f(C.prop / 1000, 2)} t`, `分离时 ${f(C.prop0 / 1000, 1)} t`);
+      const html = [
+        ['栅格舵', C.grid > 0.98 ? '已展开' : C.grid > 0.02 ? '展开中' : '收拢', C.grid > 0.02],
+        ['着陆支腿', C.legs > 0.98 ? '已锁定' : C.legs > 0.02 ? '展开中' : '收拢', C.legs > 0.02],
+        ['冷气姿控', C.rcsOn ? '喷气' : '待机', C.rcsOn],
+      ]
+        .map(([n, s, on]) => `<span class="pill ${on ? 'on' : ''}">${n} ${s}</span>`)
+        .join('');
+      if (pills.innerHTML !== html) pills.innerHTML = html;
     },
   };
 }

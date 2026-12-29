@@ -1,5 +1,5 @@
 /** 画面工具：截图、配置存档与分享链接。 */
-import type { MissionConfig, EnvOptions } from '@rocket-up/core';
+import { LAUNCHER_PRESETS, type MissionConfig, type EnvOptions } from '@rocket-up/core';
 import { store } from '../net';
 import type { World } from '../scene/world';
 import { fmtMet } from './dom';
@@ -10,6 +10,8 @@ const KEY = 'rocket-up:config';
 export interface SharedConfig {
   launcherId?: string;
   launcher?: unknown;
+  livery?: string;
+  recovery?: string | null;
   satelliteIndex?: number;
   targetId?: string;
   target?: { name: string; perigeeAlt: number; apogeeAlt: number; inc: number };
@@ -24,9 +26,15 @@ export function snapshot(cfg: MissionConfig = store.config!): SharedConfig {
   const cat = store.catalog;
   const sat = cat?.satellites.findIndex((s) => s.name === cfg.satellite.name) ?? -1;
   const tgt = cat?.targets.find((t) => t.name === cfg.target.name);
-  const preset = cat?.launchers.some((l) => l.id === cfg.launcher.id && l.name === cfg.launcher.name);
+  const L = cfg.launcher;
+  const preset = LAUNCHER_PRESETS.find((l) => l.id === L.id && l.name === L.name);
   return {
-    ...(preset ? { launcherId: cfg.launcher.id } : { launcher: cfg.launcher }),
+    ...(preset ? {
+          launcherId: L.id,
+          // 预设之上只改了回收方式或涂装时，单独记录这两项。
+          ...((L.livery ?? 'classic') !== (preset.livery ?? 'classic') ? { livery: L.livery } : {}),
+          ...((L.recovery ?? null) !== (preset.recovery ?? null) ? { recovery: L.recovery ?? null } : {}),
+        } : { launcher: cfg.launcher }),
     satelliteIndex: sat >= 0 ? sat : undefined,
     ...(tgt ? { targetId: tgt.id } : { target: { ...cfg.target } }),
     siteId: cfg.siteId,
@@ -48,6 +56,8 @@ export function sanitize(raw: unknown): SharedConfig | null {
     launcherId: str(o.launcherId, 40),
     // 构型对象由仿真会话逐项校验。
     launcher: o.launcher && typeof o.launcher === 'object' ? o.launcher : undefined,
+    livery: str(o.livery, 20),
+    recovery: o.recovery === null ? null : str(o.recovery, 20),
     satelliteIndex: numv(o.satelliteIndex),
     targetId: str(o.targetId, 40),
     siteId: str(o.siteId, 40),

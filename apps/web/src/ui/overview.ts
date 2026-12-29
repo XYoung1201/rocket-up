@@ -3,7 +3,7 @@ import { store } from '../net';
 import { h, fmtMet } from './dom';
 import { icon, type SymbolName } from './icons';
 import { elevation } from './vehicle';
-import { countdownSteps, flightSteps, readings, milestoneTime, phaseName, speeds, speedLimit, type Milestone } from './status';
+import { countdownSteps, flightSteps, readings, milestoneTime, phaseName, recoveryPhase, speeds, speedLimit, type Milestone } from './status';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const text = (el: Element, v: string) => {
@@ -29,6 +29,8 @@ export class Overview {
   private limit = 0;
   private alert = '';
   private calm = false;
+  /** 当前机位是否对准芯一级，由主程序提供 */
+  onCore = () => false;
   private serial = 0;
   private skip = $<HTMLButtonElement>('skip');
   private readings = Array.from({ length: 4 }, () => {
@@ -169,12 +171,13 @@ export class Overview {
 
   private showSteps(tm: Telemetry, solid: boolean) {
     const early = tm.t < 6.96 && tm.phase !== 'FAILED';
+    const core = this.onCore() && !!tm.recovery?.active;
     const steps = early
       ? countdownSteps(store.config!.countdown, solid, tm.phase !== 'PRELAUNCH', tm.t)
-      : flightSteps(store.events, !!tm.sat);
+      : flightSteps(store.events, !!tm.sat, core);
     this.skip.hidden = !(tm.phase === 'COUNTDOWN' && tm.t < -10.35);
-    $('satControls').hidden = !tm.sat;
-    text($('sequenceTitle'), early ? '发射程序' : tm.sat ? '卫星控制' : '飞行进程');
+    $('satControls').hidden = !tm.sat || core;
+    text($('sequenceTitle'), early ? '发射程序' : core ? '芯一级回收' : tm.sat ? '卫星控制' : '飞行进程');
     const sig = steps.map((s) => s.label + String(s.time) + s.current + s.completed).join('|') + tm.phase;
     if (sig === this.rowSig) return;
     this.rowSig = sig;
@@ -216,7 +219,9 @@ export class Overview {
           ? '需调整任务'
           : stopped
             ? '已暂停'
-            : phaseName(tm, solid);
+            : this.onCore() && tm.recovery?.active
+              ? '芯一级 · ' + recoveryPhase(tm.recovery)
+              : phaseName(tm, solid);
     text($('phase'), name);
     $('state').dataset.level = issue ? 'bad' : (ready && waiting) || stopped ? 'idle' : ready ? 'ready' : 'active';
     const notice = $('notice');
@@ -241,7 +246,7 @@ export class Overview {
     $('actions').classList.toggle('counting', count);
     $('actions').classList.toggle('airborne', !ready && !count);
     document.body.dataset.phase = tm.phase;
-    readings(tm, store.site.alt).forEach(([label, v, u], i) => {
+    readings(tm, store.site.alt, this.onCore()).forEach(([label, v, u], i) => {
       const { key, value, unit } = this.readings[i];
       text(key, label);
       text(value, v);

@@ -6,13 +6,13 @@ import { MissionSim } from './mission';
 import type { MissionConfig, Command, Telemetry } from './types';
 import type { AscentPlan } from './mission';
 import { defaultMissionConfig, TARGET_PRESETS } from './presets';
-import { LAUNCHER_PRESETS, LAUNCH_SITES, sanitizeLauncher } from '../vehicle/launcher';
+import { LAUNCHER_PRESETS, LAUNCH_SITES, LIVERY_IDS, canRecover, sanitizeLauncher, type LiveryId, type RecoveryMode } from '../vehicle/launcher';
 import { SATELLITE_PRESETS } from '../vehicle/spacecraft';
 
 const TICK_MS = 33;
 const PATH_PERIOD_MS = 1000;
 
-export type ConfigPatch = Partial<MissionConfig> & { launcherId?: string; satelliteIndex?: number; targetId?: string };
+export type ConfigPatch = Partial<MissionConfig> & { launcherId?: string; satelliteIndex?: number; targetId?: string; recovery?: RecoveryMode | null; livery?: LiveryId };
 export type Planner = (cfg: MissionConfig) => Promise<AscentPlan>;
 export type Sender = (msg: unknown) => void;
 
@@ -142,6 +142,8 @@ export class Session {
       const l = sanitizeLauncher(c.launcher);
       if (l) this.cfg.launcher = l;
     }
+    if (c.livery !== undefined && LIVERY_IDS.includes(c.livery)) this.cfg.launcher.livery = c.livery;
+    if (c.recovery !== undefined) this.cfg.launcher.recovery = (c.recovery === 'rtls' || c.recovery === 'downrange') && canRecover(this.cfg.launcher) ? c.recovery : null;
     if (c.satelliteIndex !== undefined && SATELLITE_PRESETS[c.satelliteIndex]) this.cfg.satellite = structuredClone(SATELLITE_PRESETS[c.satelliteIndex]);
     if (c.targetId) {
       const t = TARGET_PRESETS.find((x) => x.id === c.targetId);
@@ -180,6 +182,12 @@ export class Session {
           return;
         }
         this.apply(msg.config);
+        // 换涂装不影响弹道，保留已有规划。
+        if (Object.keys(msg.config).join() === 'livery') {
+          this.rebuild();
+          this.send({ type: 'planning', active: this.planning });
+          return;
+        }
         this.plan = null;
         this.cfg.kickDeg = null;
         this.rebuild();

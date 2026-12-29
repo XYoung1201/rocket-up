@@ -48,6 +48,7 @@ export function defaultMissionConfig(): MissionConfig {
 /** 典型任务：一键配置运载器、载荷、发射场与目标轨道。 */
 export const MISSION_PRESETS: { id: string; name: string; desc: string; launcherId: string; satelliteIndex: number; siteId: string; targetId: string }[] = [
   { id: 'leo-remote', name: '近地遥感', desc: 'RU-2 文昌 → LEO 400 km', launcherId: 'ru2', satelliteIndex: 0, siteId: 'wenchang', targetId: 'leo400' },
+  { id: 'recovery', name: '芯一级回收', desc: 'RU-9R 文昌 → LEO 400 km，芯一级返场垂直着陆', launcherId: 'ru9r', satelliteIndex: 0, siteId: 'wenchang', targetId: 'leo400' },
   { id: 'sso-imaging', name: '太阳同步成像', desc: 'RU-2 太原 → SSO 600 km 两次点火', launcherId: 'ru2', satelliteIndex: 0, siteId: 'taiyuan', targetId: 'sso600' },
   { id: 'gto-comm', name: '同步转移通信', desc: 'RU-5H 西昌 → GTO', launcherId: 'ru5h', satelliteIndex: 0, siteId: 'xichang', targetId: 'gto' },
   { id: 'smallsat', name: '固体快响小卫星', desc: 'RU-1S 酒泉 → SSO 500 km', launcherId: 'ru1s', satelliteIndex: 1, siteId: 'jiuquan', targetId: 'sso500' },

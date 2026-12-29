@@ -54,6 +54,9 @@ export class Store {
   hist: HistSample[] = [];
   peakDynQ = 0; // 遥测峰值（Pa），关闭面板后继续记录。
   track: [number, number][] = [];
+  /** 芯一级分离后的星下点与高度、速度记录 */
+  coreTrack: [number, number][] = [];
+  coreHist: { t: number; alt: number; vel: number; prop: number }[] = [];
   impacts: { lat: number; lon: number; label: string }[] = [];
   private lastHistT = -1e9;
   private listeners = new Map<string, Set<Listener>>();
@@ -144,6 +147,8 @@ export class Store {
     this.hist = [];
     this.peakDynQ = 0;
     this.track = [];
+    this.coreTrack = [];
+    this.coreHist = [];
     this.impacts = [];
     this.orbitPath = [];
     this.groundFuture = [];
@@ -249,6 +254,11 @@ export class Store {
     const step = tm.phase === 'ASCENT' ? 0.5 : Math.max(1, this.effWarp / 30);
     if (tm.t - this.lastHistT < step) return;
     this.lastHistT = tm.t;
+    const C = tm.recovery;
+    if (C?.active && (!C.landed || !this.coreHist.length || this.coreHist[this.coreHist.length - 1].vel > 0.5)) {
+      this.coreTrack.push([C.lat, C.lon]);
+      this.coreHist.push({ t: tm.t, alt: Math.max(0, C.alt - C.site.alt) / 1000, vel: C.speed, prop: C.prop / 1000 });
+    }
     const s: HistSample = {
       t: tm.t,
       alt: (S ? S.alt : R ? R.alt : 0) / 1000,

@@ -1,4 +1,4 @@
-import type { Telemetry, SimEvent } from '@rocket-up/core';
+import type { RecoverySnap, Telemetry, SimEvent } from '@rocket-up/core';
 import { fmtMet } from './dom';
 
 export interface Milestone {
@@ -41,19 +41,33 @@ const labels: Record<string, string> = {
   deployed: '太阳翼锁定',
   sunacq: '对日捕获',
 };
-export function flightSteps(events: SimEvent[], satellite: boolean): Milestone[] {
+const coreLabels: Record<string, string> = {
+  recsep: '芯一级分离',
+  'rec-grid': '栅格舵展开',
+  'rec-bbign': '返场点火',
+  'rec-bbcut': '返场关机',
+  'rec-entryign': '再入点火',
+  'rec-entrycut': '再入关机',
+  'rec-landign': '着陆点火',
+  'rec-legs': '支腿展开',
+  'rec-land': '平稳着陆',
+  'rec-fail': '回收失败',
+};
+/** core 为 true 时只列芯一级的回收动作，与芯一级、着陆场机位配套。 */
+export function flightSteps(events: SimEvent[], satellite: boolean, core = false): Milestone[] {
   const found: Milestone[] = [];
-  for (let i = events.length - 1; i >= 0 && found.length < (satellite ? 3 : 5); i--) {
+  for (let i = events.length - 1; i >= 0 && found.length < (satellite && !core ? 3 : 5); i--) {
     const e = events[i];
-    const name =
-      labels[e.key] ??
+    const name = core
+      ? coreLabels[e.key]
+      : (labels[e.key] ??
       (/^meco\d+$/.test(e.key)
         ? '主发动机关机'
         : /^sep\d+$/.test(e.key)
           ? '级间分离'
           : /^ign\d+$/.test(e.key)
             ? '上面级点火'
-            : '');
+            : ''));
     if (!name) continue;
     const peak = e.key === 'maxq' ? e.text.match(/T\+([\d.]+)/) : null;
     found.unshift({ time: peak ? Number(peak[1]) : e.t, label: name, current: found.length === 0, completed: found.length > 0 });
@@ -69,7 +83,32 @@ export function milestoneTime(time: number) {
 export type Reading = [label: string, value: string, unit: string];
 const fmt = (x: number, d = 1) => (!Number.isFinite(x) ? '—' : (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d));
 
-export function readings(tm: Telemetry, siteAltitude: number): Reading[] {
+export const recoveryPhase = (r: RecoverySnap) =>
+  ({
+    STANDBY: '待分离',
+    SEP: '分离调姿',
+    BOOSTBACK: '返场点火',
+    COAST: '惯性滑行',
+    ENTRY: r.engineOn ? '再入点火' : '气动减速',
+    LANDING: '着陆点火',
+    LANDED: '已着陆',
+    FAILED: '回收失败',
+  })[r.phase as string] ?? r.phase;
+
+/** 芯一级与着陆场机位下，底部读数换成芯一级自身的数据。 */
+export function coreReadings(r: RecoverySnap): Reading[] {
+  const d = r.distanceToSite;
+  const height = Math.max(0, r.alt - r.site.alt);
+  return [
+    r.landed ? ['芯一级高度', '0', 'm'] : height < 1000 ? ['芯一级高度', fmt(height, 0), 'm'] : ['芯一级高度', fmt(r.alt / 1000, 2), 'km'],
+    ['芯一级速度', fmt(r.speed, 1), 'm/s'],
+    d < 1000 ? ['距着陆点', fmt(d, 0), 'm'] : ['距着陆点', fmt(d / 1000, 1), 'km'],
+    ['剩余推进剂', fmt(r.prop / 1000, 2), 't'],
+  ];
+}
+
+export function readings(tm: Telemetry, siteAltitude: number, core = false): Reading[] {
+  if (core && tm.recovery?.active) return coreReadings(tm.recovery);
   if (tm.sat) {
     const s = tm.sat;
     return [
@@ -99,7 +138,7 @@ export function readings(tm: Telemetry, siteAltitude: number): Reading[] {
 export const speeds = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000] as const;
 export function speedLimit(tm: Telemetry) {
   if (tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN') return 20;
-  if (tm.phase === 'ASCENT' || tm.rocket?.engineOn || tm.sat?.burning) return 50;
+  if (tm.phase === 'ASCENT' || tm.rocket?.engineOn || tm.sat?.burning || (tm.recovery?.active && !tm.recovery.settled)) return 50;
   return 10000;
 }
 

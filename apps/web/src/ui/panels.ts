@@ -1,10 +1,11 @@
 /** 工具区与任务概览共用位置。切换工具不遮挡桌面取景框。 */
 import type { AttMode, ControlLaw, EnvOptions, ManeuverRequest, Telemetry, AdcsSettings } from '@rocket-up/core';
-import { defaultAdcsSettings, DEG, RAD, MU_EARTH, R_EARTH, G0, ATT_MODE_NAMES, MISSION_PRESETS, rvToElements, FUELS, CYCLES, buildLauncherSpec, LAUNCHER_PRESETS, lunarWindows, hohmannWindow, PLANETS } from '@rocket-up/core';
+import { defaultAdcsSettings, DEG, RAD, MU_EARTH, R_EARTH, G0, ATT_MODE_NAMES, MISSION_PRESETS, rvToElements, FUELS, CYCLES, buildLauncherSpec, LAUNCHER_PRESETS, canRecover, lunarWindows, hohmannWindow, PLANETS } from '@rocket-up/core';
 import type { LauncherConfig, FuelId, EngineCycle, StageConfig, CompanionSpec } from '@rocket-up/core';
 import { deck, PHASE_NAMES, type MusicPhase } from './audio';
 import { saveLocal, hasSaved, clearSaved, copyShareLink } from './tools';
 import { store } from '../net';
+import { LIVERIES } from '../scene/livery';
 import type { World, ViewOptions } from '../scene/world';
 import { h, group, field, note, seg, chips, markChip, toggle, range, select, num, f, fmtDur } from './dom';
 import { Chart } from './chart';
@@ -49,7 +50,7 @@ export class Flyout {
     document.getElementById('flyClose')!.addEventListener('click', () => this.close());
     for (const e of ['config', 'plan'])
       store.on(e, () => {
-        if (e === 'plan' && this.cur !== 'mission') return;
+        if (e === 'plan' && this.cur !== 'mission' && this.cur !== 'rocket') return;
         this.refresh();
       });
   }
@@ -558,6 +559,56 @@ function builder(L: LauncherConfig, locked: boolean) {
   return wrap;
 }
 
+/** 芯一级回收方式。不满足条件时说明原因，不提供无效选项。 */
+function recoveryGroup(L: LauncherConfig) {
+  const locked = !preLaunch();
+  const able = canRecover(L);
+  const pick = chips(
+    [
+      ['none', '不回收'],
+      ['rtls', '返场着陆', '分离后调头返回，落在发射场附近的场坪'],
+      ['downrange', '下行着陆', '沿弹道下落，落在航程下方的回收船或场坪'],
+    ],
+    L.recovery ?? 'none',
+    (v) => store.configure({ recovery: v === 'none' ? null : v }),
+  );
+  pick.querySelectorAll('button').forEach((b) => (b.disabled = locked || !able));
+  const info = h('div', { class: 'note' });
+  const r = store.plan?.recovery;
+  if (!able) info.textContent = L.boosters ? '带助推器的构型不能回收：支腿与助推器安装位置重合。可在“构型编辑”中去掉助推器。' : '回收需要两级以上，且芯一级为液体发动机。';
+  else if (!L.recovery) info.textContent = '芯一级分离后坠落。选择回收方式会预留部分推进剂，运载能力随之下降。';
+  else if (store.planning || !r) info.textContent = '正在计算回收弹道…';
+  else if (!r.success) {
+    info.className = 'note bad';
+    info.textContent = r.note;
+  } else
+    info.innerHTML = `落点 <b>${r.site.type === 'sea' ? '海上回收船' : '陆上场坪'}</b>，距发射场 <b>${f(r.site.downrangeKm, r.site.downrangeKm < 10 ? 1 : 0)} km</b><br>分离时推进剂 <b>${f(r.propAtSepKg / 1000, 1)} t</b>，着陆后剩余 <b>${f(r.fuelLeftKg / 1000, 1)} t</b><br>回收机动合计 <b>${f(r.totalDv, 0)} m/s</b>，分离后 <b>${f(r.flightTimeS / 60, 1)} min</b> 着陆`;
+  return group('芯一级回收', pick, info);
+}
+
+/** 涂装只改外观，切换后画面立即更新，不重新规划弹道。 */
+function liveryGroup(L: LauncherConfig) {
+  const cur = L.livery ?? 'classic';
+  const locked = !preLaunch();
+  return group(
+    '箭体涂装',
+    h(
+      'div',
+      { class: 'liveries' },
+      ...Object.values(LIVERIES).map((p) => {
+        const b = h(
+          'button',
+          { class: 'livery' + (p.id === cur ? ' on' : ''), title: p.desc, disabled: locked, 'aria-pressed': String(p.id === cur) },
+          h('i', { style: 'background:' + p.swatch }),
+          h('span', { text: p.name }),
+        );
+        b.addEventListener('click', () => p.id !== cur && store.configure({ livery: p.id }));
+        return b;
+      }),
+    ),
+  );
+}
+
 function rocketPanel(): Panel {
   let sub: 'stack' | 'build' | 'limits' = 'stack';
   return {
@@ -571,6 +622,9 @@ function rocketPanel(): Panel {
         if (sub === 'build') {
           content.append(builder(L, !preLaunch()));
         } else if (sub === 'stack') {
+          content.append(recoveryGroup(L), liveryGroup(L));
+          const parts = group('各级参数');
+          content.append(parts);
           if (L.boosters) {
             const b = L.boosters;
             content.append(
@@ -1382,6 +1436,7 @@ function viewPanel(world: World): Panel {
         ['启动倒计时', 'L'],
         ['暂停或继续', '空格'],
         ['暂停时单步 1 秒', 'N'],
+        ['快进到下一动作', 'J'],
         ['截图导出 PNG', 'P'],
         ['声音开关 / 下一首', 'M  /  B'],
         ['手动驾驶开关', 'G'],
@@ -1393,6 +1448,7 @@ function viewPanel(world: World): Panel {
         ['卫星、轨道', '3  /  4'],
         ['发动机、远景', '5  /  6'],
         ['太阳系', '7'],
+        ['芯一级、着陆场', '8  /  9'],
         ['隐藏或恢复界面', 'H'],
         ['切换全屏', 'F'],
         ['返回', 'Esc'],

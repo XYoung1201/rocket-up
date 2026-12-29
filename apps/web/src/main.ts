@@ -6,6 +6,7 @@ import { store } from './net';
 import { World, type CamMode } from './scene/world';
 import { Flyout } from './ui/panels';
 import { Instruments } from './ui/dock';
+import { SequenceBar } from './ui/sequence';
 import { Overview } from './ui/overview';
 import { icon, installSymbols } from './ui/icons';
 import { Pilot } from './ui/pilot';
@@ -21,7 +22,16 @@ const world = new World($<HTMLCanvasElement>('gl'));
 const panel = new Flyout(world);
 const data = new Instruments();
 const overview = new Overview();
+overview.onCore = () => world.mode === 'core' || world.mode === 'landing';
 const ending = new Ending();
+const sequence = new SequenceBar(
+  (who) => {
+    const onCore = overview.onCore();
+    if (who === 'core' && !onCore) choose(store.tm?.recovery?.active ? 'core' : 'landing');
+    else if (who === 'rocket' && onCore) choose(store.tm?.sat ? 'sat' : 'chase');
+  },
+  (m) => overview.notify(m, true),
+);
 const pilot = new Pilot((m) => overview.notify(m, true));
 const compact = matchMedia('(max-width: 759px), (max-height: 539px)');
 const cameraButtons = document.querySelectorAll<HTMLButtonElement>('#cameras button');
@@ -184,6 +194,9 @@ addEventListener('keydown', (e) => {
     case 'p':
       shoot();
       break;
+    case 'j':
+      sequence.next();
+      break;
     case 'n':
       overview.stepOnce();
       break;
@@ -313,8 +326,9 @@ function loop(now: number) {
     pilot.update(tm);
     ending.update(tm);
     xferStrip(tm);
-    deck.update(tm);
+    deck.update(tm, world.mode);
     updateCameras();
+    sequence.update(tm);
     panel.tick(tm);
     data.draw(tm);
   }

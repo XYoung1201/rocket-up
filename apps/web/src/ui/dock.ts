@@ -7,6 +7,7 @@ import { h, fmtMet, select } from './dom';
 import { icon } from './icons';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+type Group = 'ascent' | 'orbit' | 'core';
 type ChartDef = { id: string; label: string; series: () => Series[] };
 const H = () => store.hist;
 const S = (name: string, unit: string, color: string, key: keyof (typeof store.hist)[number], axis: 0 | 1 = 0): Series => ({
@@ -16,7 +17,18 @@ const S = (name: string, unit: string, color: string, key: keyof (typeof store.h
   axis,
   data: H().map((x) => [x.t, x[key] as number]),
 });
-const CHARTS: Record<'ascent' | 'orbit', ChartDef[]> = {
+const CHARTS: Record<Group, ChartDef[]> = {
+  core: [
+    {
+      id: 'corealt',
+      label: '高度 / 速度',
+      series: () => [
+        { name: '高度', unit: 'km', color: '#63d6c1', data: store.coreHist.map((x) => [x.t, x.alt]) },
+        { name: '相对速度', unit: 'm/s', color: '#efb546', axis: 1, data: store.coreHist.map((x) => [x.t, x.vel]) },
+      ],
+    },
+    { id: 'coreprop', label: '推进剂', series: () => [{ name: '剩余推进剂', unit: 't', color: '#efb546', data: store.coreHist.map((x) => [x.t, x.prop]) }] },
+  ],
   ascent: [
     {
       id: 'altvel',
@@ -89,7 +101,7 @@ const domains: Record<string, string> = {
   system: '系统',
 };
 const titles: Record<string, string> = { map: '地面航迹', log: '事件日志', chart: '遥测曲线', telemetry: '实时遥测' };
-const stageText: Record<string, string> = { ascent: '上升段', orbit: '在轨' };
+const stageText: Record<string, string> = { ascent: '上升段', orbit: '在轨', core: '芯一级' };
 
 export class Instruments {
   private map = new GroundMap($<HTMLCanvasElement>('mapCanvas'));
@@ -97,9 +109,10 @@ export class Instruments {
   private hud = new TelemetryCard();
   private body = document.querySelector<HTMLElement>('#dock .dock-body')!;
   private nav = document.querySelectorAll<HTMLButtonElement>('#dockTabs button');
-  private group: 'ascent' | 'orbit' = 'ascent';
-  private chartSel: Record<string, string> = { ascent: 'altvel', orbit: 'apsis' };
+  private group: Group = 'ascent';
+  private chartSel: Record<string, string> = { ascent: 'altvel', orbit: 'apsis', core: 'corealt' };
   private separated: number | null = null;
+  private coreAway = false;
   private log = $('logList');
   private logPane = this.log.parentElement!;
   tab = '';
@@ -111,6 +124,7 @@ export class Instruments {
     store.on('reset', () => {
       this.log.replaceChildren();
       this.separated = null;
+      this.coreAway = false;
       this.group = 'ascent';
       this.hud = new TelemetryCard();
       this.refreshSelect();
@@ -120,7 +134,11 @@ export class Instruments {
       const tm = store.tm!;
       if (tm.sat && this.separated === null) {
         this.separated = tm.t;
-        this.group = 'orbit';
+        if (this.group === 'ascent') this.group = 'orbit';
+        this.refreshSelect();
+      }
+      if (!this.coreAway && tm.recovery?.active) {
+        this.coreAway = true;
         this.refreshSelect();
       }
     });
@@ -156,13 +174,13 @@ export class Instruments {
     const box = $('dockExtra');
     box.hidden = this.tab !== 'chart';
     if (box.hidden) return;
-    const list = (this.separated === null ? ['ascent'] : ['ascent', 'orbit']) as ('ascent' | 'orbit')[];
+    const list = ['ascent', ...(this.separated === null ? [] : ['orbit']), ...(this.coreAway ? ['core'] : [])] as Group[];
     const options = list.flatMap((k) =>
       CHARTS[k].map((d): [string, string] => [k + '/' + d.id, (list.length > 1 ? stageText[k] + ' · ' : '') + d.label]),
     );
     const input = select(options, this.group + '/' + this.chartSel[this.group], (v) => {
       const [g, id] = v.split('/');
-      this.group = g as 'ascent' | 'orbit';
+      this.group = g as Group;
       this.chartSel[g] = id;
     });
     input.setAttribute('aria-label', '曲线类型');
@@ -197,7 +215,7 @@ export class Instruments {
       const def = CHARTS[this.group].find((d) => d.id === this.chartSel[this.group])!;
       const split = this.separated;
       let series = def.series();
-      if (split !== null)
+      if (split !== null && this.group !== 'core')
         series = series.map((s) =>
           s.dashed ? s : { ...s, data: s.data.filter((p) => (this.group === 'ascent' ? p[0] <= split : p[0] >= split)) },
         );

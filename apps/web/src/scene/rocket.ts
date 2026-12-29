@@ -4,7 +4,7 @@ import type { VehicleGeometry, DebrisSnap, RocketSnap } from '@rocket-up/core';
 import { Hardware, TAU, finish, radial, type XYZ } from './hardware';
 import { engineLayout } from './kinematics';
 import { Exhaust } from './exhaust';
-import { paint } from './livery';
+import { liveryOf, paint } from './livery';
 import { releaseGas } from './release';
 import { RecoveryRig } from './recoveryHardware';
 
@@ -12,16 +12,17 @@ type Stage = VehicleGeometry['stages'][number];
 type Motor = Stage | NonNullable<VehicleGeometry['boosters']>;
 const headroom = (s: Motor, i: number) => Math.min(s.length * 0.46, s.solid ? 1.5 : i === 0 ? 2.6 : 3.2);
 
-function finishes() {
+function finishes(id?: string) {
+  const p = liveryOf(id);
   return {
-    white: finish(0xe8ecf0, 0.43, 0.08),
+    white: finish(p.hull, p.rough, p.metal),
     alloy: finish(0xb0bcc6, 0.3, 0.76),
     steel: finish(0x63707d, 0.36, 0.69),
     dark: finish(0x232e3b, 0.53, 0.37, { side: T.DoubleSide }),
     carbon: finish(0x101724, 0.63, 0.19),
     ceramic: finish(0xcab691, 0.71, 0.05, { side: T.BackSide }),
     gold: finish(0xd8a44d, 0.37, 0.65),
-    red: finish(0xc33228, 0.53, 0.18),
+    red: finish(p.trim, 0.5, 0.18),
     bell: finish(0x514946, 0.39, 0.74),
     liner: finish(0x502b1a, 0.65, 0.54, { side: T.BackSide }),
   };
@@ -142,7 +143,8 @@ export class RocketModel {
     this.stageBase = [];
     this.stageTop = [];
     this.centers.clear();
-    this.materials = finishes();
+    this.materials = finishes(g.livery);
+    const look = liveryOf(g.livery);
     const m = this.materials;
     let y = 0;
     const last = g.stages.length - 1;
@@ -152,9 +154,9 @@ export class RocketModel {
       const h = headroom(s, i);
       const L = s.length;
       const hw = new Hardware();
-      const foam = i === 0 && s.fuel === 'hydrolox';
-      const skin = finish(0xffffff, foam ? 0.84 : 0.44, 0.055, {
-        map: paint(i === 0 ? 'core' : 'upper', r, L - h, g.id, i, foam),
+      const foam = i === 0 && s.fuel === 'hydrolox' && look.id === 'classic';
+      const skin = finish(0xffffff, foam ? 0.84 : look.rough, foam ? 0.055 : look.metal, {
+        map: paint(i === 0 ? 'core' : 'upper', r, L - h, g.id, i, foam, g.livery),
       });
       hw.cyl(skin, [0, (L + h) / 2, 0], r, L - h, 80, r, true);
       tankDetail(hw, m, r, h, L - h, false, s.solid);
@@ -243,11 +245,12 @@ export class RocketModel {
 
   private buildBoosters(b: NonNullable<VehicleGeometry['boosters']>) {
     const m = this.materials;
+    const look = liveryOf(this.geom.livery);
     const r = b.diameter / 2;
     const h = headroom(b, 0),
       L = b.length;
     const radialDistance = this.geom.stages[0].diameter / 2 + r + 0.21;
-    const skin = finish(0xffffff, 0.48, 0.06, { map: paint('booster', r, L - h, this.geom.id) });
+    const skin = finish(0xffffff, look.rough + 0.04, look.metal, { map: paint('booster', r, L - h, this.geom.id, 0, false, this.geom.livery) });
     for (let i = 0; i < b.count; i++) {
       const hw = new Hardware();
       hw.cyl(skin, [0, (L + h) / 2, 0], r, L - h, 56, r, true);
@@ -277,6 +280,7 @@ export class RocketModel {
 
   private buildFairing(f: VehicleGeometry['fairing'], bottomRadius: number) {
     const m = this.materials;
+    const look = liveryOf(this.geom.livery);
     const r = f.diameter / 2,
       L = f.length;
     const shoulder = L * 0.118;
@@ -289,7 +293,7 @@ export class RocketModel {
       [r, barrel - 0.05],
       ...ogive(r, L - barrel).map(([x, y]): [number, number] => [x, y + barrel]),
     ];
-    const skin = finish(0xffffff, 0.36, 0.065, { map: paint('fairing', r, L, this.geom.id) });
+    const skin = finish(0xffffff, look.rough - 0.06, look.metal, { map: paint('fairing', r, L, this.geom.id, 0, false, this.geom.livery) });
     for (let i = 0; i < 2; i++) {
       // 本体 +Y 是建模系 −X。第 0 瓣必须向 −X 打开，与后端分离速度同向。
       const start = i === 0 ? Math.PI : 0;

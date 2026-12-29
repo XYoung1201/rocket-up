@@ -228,7 +228,7 @@ export class SoundDeck {
   }
 
   /** 每帧调用：阶段切换音乐、倒计时提示音、发动机轰鸣。 */
-  update(tm: Telemetry) {
+  update(tm: Telemetry, view = '') {
     if (this.phase !== (this.prefs.music && !this.prefs.muted ? this.phaseOf(tm) : null)) this.applyMusic();
     if (!this.ctx || this.ctx.state !== 'running') return;
     if (tm.phase === 'COUNTDOWN' && tm.t < 0) {
@@ -239,7 +239,51 @@ export class SoundDeck {
     const R = tm.rocket;
     // 发动机轰鸣：随推力增大、随环境大气压降低而衰减，暂停时静音。
     const loud = R && R.thrust > 0 && store.running && !tm.sat ? Math.min(1, R.thrust / 8e6) * (0.25 + 0.75 * Math.min(1, R.ambientP / 101325)) : 0;
+    const C = tm.recovery;
+    if (C?.active && store.running && (view === 'core' || view === 'landing')) {
+      // 对准芯一级时改听它的发动机；着陆场机位按距离衰减并受空气密度影响。
+      const air = Math.exp(-Math.max(0, C.alt) / 7800);
+      const near = view === 'core' ? 1 : 1 / (1 + (C.distanceToSite / 2600) ** 2);
+      this.engine(C.engineOn ? (0.22 + 0.34 * Math.min(1, (C.enginesOn * C.throttle) / 3)) * (0.2 + 0.8 * air) * near : 0);
+      if (C.rcsOn && C.alt > 25e3 && view === 'core') this.hiss();
+      if (view === 'landing' && this.coreSpeed > 340 && C.speed <= 340 && C.alt < 20e3) this.boom(C.distanceToSite / 340);
+      this.coreSpeed = C.speed;
+      return;
+    }
+    this.coreSpeed = 0;
     this.engine(loud);
+  }
+
+  private coreSpeed = 0;
+  private lastHiss = 0;
+  /** 冷气姿控喷嘴：短促的高频气流声。 */
+  private hiss() {
+    const ctx = this.ctx!;
+    const t = ctx.currentTime;
+    if (t - this.lastHiss < 0.26) return;
+    this.lastHiss = t;
+    this.burst(t, 0.2, 'highpass', 2600, 0.05);
+  }
+  /** 音爆：前后激波各一声，按距离延迟传到着陆场。 */
+  private boom(delay: number) {
+    const t = this.ctx!.currentTime + Math.min(6, delay);
+    this.burst(t, 0.5, 'lowpass', 210, 1.5);
+    this.burst(t + 0.13, 0.7, 'lowpass', 170, 1.3);
+  }
+  private burst(t: number, dur: number, type: BiquadFilterType, freq: number, vol: number) {
+    const ctx = this.ctx!;
+    const buf = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * dur), ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 2;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.value = freq;
+    const gain = ctx.createGain();
+    gain.gain.value = vol;
+    src.connect(filter).connect(gain).connect(this.sfxBus!);
+    src.start(t);
   }
 
   private engine(level: number) {
@@ -314,8 +358,9 @@ export class SoundDeck {
     if (!this.ctx || this.ctx.state !== 'running' || !this.prefs.sfx) return;
     for (const e of list) {
       if (/^(bsep|fairing|sep\d*|sep)$/.test(e.key)) this.thump();
-      else if (/^ign\d+$|^burn2$|^ign$/.test(e.key)) this.thump(0.35);
+      else if (/^ign\d+$|^burn2$|^ign$|^rec-(bbign|entryign|landign|legs)$/.test(e.key)) this.thump(0.35);
       else if (e.key === 'orbit' && e.level === 'success') this.chime([660, 880, 1320]);
+      else if (e.key === 'rec-land') this.chime([523, 659, 784, 1047]);
       else if (e.key === 'cut' && e.level === 'success') this.chime([880, 1320], 0.1);
       else if (e.level === 'fail') this.chime([440, 330, 220], 0.18);
     }

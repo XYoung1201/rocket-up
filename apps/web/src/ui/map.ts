@@ -6,7 +6,8 @@ import { COMP_COLORS } from './colors';
 
 const gold = '#ffc75a',
   pathBlue = '#bddcff',
-  stationGreen = '#70e0bb';
+  stationGreen = '#70e0bb',
+  coreTeal = '#63d6c1';
 const coord = (x: number, minus: string, plus: string) => Math.abs(x).toFixed(2) + '°' + (x < 0 ? minus : plus);
 
 export class GroundMap {
@@ -145,6 +146,7 @@ export class GroundMap {
     }
     line(store.groundFuture, pathBlue, 1.75, true);
     line(store.track, gold, 2.1);
+    line(store.coreTrack, coreTeal, 1.8);
     for (const im of store.impacts) {
       const u = x(im.lon),
         v = y(im.lat);
@@ -202,6 +204,27 @@ export class GroundMap {
         c.fill();
       }
       label(store.site.name, u, v, '#fff3d5');
+    }
+    const C = tm.recovery;
+    if (C) {
+      // 着陆场为双环靶标，飞行中的芯一级为青色圆点。
+      const u = x(C.site.lon),
+        v = y(C.site.lat);
+      if (Math.hypot(px - u, py - v) > 13) {
+        c.strokeStyle = coreTeal;
+        c.lineWidth = 1.5;
+        for (const r of [3, 6.5]) {
+          c.beginPath();
+          c.arc(u, v, r, 0, Math.PI * 2);
+          c.stroke();
+        }
+        label(C.site.type === 'sea' ? '回收船' : '着陆场', u, v, coreTeal);
+      }
+      if (C.active && !C.landed) {
+        disc(x(C.lon), y(C.lat), 5.4, '#0b172c');
+        disc(x(C.lon), y(C.lat), 4, coreTeal);
+        label('芯一级', x(C.lon), y(C.lat), coreTeal);
+      }
     }
     for (const st of [...tm.stations].sort((a, b) => Number(b.visible) - Number(a.visible))) {
       const u = x(st.lon),
