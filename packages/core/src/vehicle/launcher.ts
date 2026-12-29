@@ -48,6 +48,12 @@ export interface BoosterConfig {
   diameter: number;
 }
 
+/** 芯一级回收方式：rtls 返场着陆，downrange 沿弹道下行落到平台或驳船 */
+export type RecoveryMode = 'rtls' | 'downrange';
+/** 箭体涂装方案 */
+export type LiveryId = 'classic' | 'carbon' | 'ember' | 'aurora' | 'azure' | 'steel';
+export const LIVERY_IDS: LiveryId[] = ['classic', 'carbon', 'ember', 'aurora', 'azure', 'steel'];
+
 export interface LauncherConfig {
   id: string;
   name: string;
@@ -58,6 +64,9 @@ export interface LauncherConfig {
   /** 最大动压限制 Pa（液体级节流），最大过载 g */
   maxQ: number;
   maxG: number;
+  /** 芯一级垂直回收；仅适用于液体芯一级且不带捆绑助推器的构型 */
+  recovery?: RecoveryMode | null;
+  livery?: LiveryId;
 }
 
 export interface PropulsionSpec {
@@ -91,7 +100,13 @@ export interface LauncherSpec {
   maxG: number;
   liftoffMass: number; // 不含载荷
   refArea: number;
+  recovery: RecoveryMode | null;
 }
+
+/** 栅格舵、支腿、冷气推力器等回收硬件质量 kg，按箭径平方缩放 */
+export const recoveryHardwareMass = (diameter: number) => Math.min(9000, Math.max(2000, 5200 * (diameter / 3.35) ** 2));
+/** 构型是否具备芯一级回收条件 */
+export const canRecover = (cfg: Pick<LauncherConfig, 'stages' | 'boosters'>) => cfg.stages.length > 1 && cfg.stages[0].fuel !== 'solid' && !(cfg.boosters && cfg.boosters.count > 0);
 
 function buildPropulsion(name: string, fuel: FuelId, cycle: EngineCycle, engines: number, fVacEach: number, prop: number, dry: number | undefined, vac: boolean, diameter: number, throttleMin = 0.55, restarts = 0): PropulsionSpec {
   const f = FUELS[fuel];
@@ -119,6 +134,8 @@ export function buildLauncherSpec(cfg: LauncherConfig): LauncherSpec {
   const stages = cfg.stages.map((s, i) =>
     buildPropulsion(s.name, s.fuel, s.cycle, s.engines, s.thrustVacPerEngine, s.propellant, s.dryMass, s.vacuumNozzle ?? i > 0, s.diameter ?? cfg.diameter, s.throttleMin, s.restarts ?? (i === cfg.stages.length - 1 ? 2 : 0)),
   );
+  const recovery = cfg.recovery && canRecover(cfg) ? cfg.recovery : null;
+  if (recovery) stages[0].dryMass += recoveryHardwareMass(stages[0].diameter);
   let boosters: LauncherSpec['boosters'] = null;
   if (cfg.boosters && cfg.boosters.count > 0) {
     const b = cfg.boosters;
@@ -128,7 +145,7 @@ export function buildLauncherSpec(cfg: LauncherConfig): LauncherSpec {
   for (const s of stages) liftoff += s.propellant + s.dryMass;
   if (boosters) liftoff += boosters.count * (boosters.propellant + boosters.dryMass);
   const refArea = Math.PI * (cfg.diameter / 2) ** 2 + (boosters ? boosters.count * Math.PI * (boosters.diameter / 2) ** 2 : 0);
-  return { id: cfg.id, name: cfg.name, diameter: cfg.diameter, stages, boosters, fairing: cfg.fairing, maxQ: cfg.maxQ, maxG: cfg.maxG, liftoffMass: liftoff, refArea };
+  return { id: cfg.id, name: cfg.name, diameter: cfg.diameter, stages, boosters, fairing: cfg.fairing, maxQ: cfg.maxQ, maxG: cfg.maxG, liftoffMass: liftoff, refArea, recovery };
 }
 
 /** 气动阻力系数随马赫数（细长体，零攻角） */
@@ -188,6 +205,20 @@ export const LAUNCHER_PRESETS: LauncherConfig[] = [
     fairing: { mass: 450, length: 5.2, diameter: 2.2 },
     maxQ: 60000,
     maxG: 7,
+  },
+  {
+    id: 'ru9r',
+    name: 'RU-9R 可回收 · 煤油两级，芯一级返场着陆',
+    diameter: 3.66,
+    stages: [
+      { name: '芯一级', fuel: 'kerolox', cycle: 'staged', engines: 9, thrustVacPerEngine: 860e3, propellant: 380000, dryMass: 26000, throttleMin: 0.4 },
+      { name: '芯二级', fuel: 'kerolox', cycle: 'staged', engines: 1, thrustVacPerEngine: 950e3, propellant: 98000, throttleMin: 0.45, restarts: 2 },
+    ],
+    boosters: null,
+    fairing: { mass: 1900, length: 12, diameter: 5.0 },
+    maxQ: 36000,
+    maxG: 4.5,
+    recovery: 'rtls',
   },
 ];
 
@@ -260,6 +291,7 @@ export function sanitizeLauncher(raw: unknown): LauncherConfig | null {
   const fr = (o.fairing ?? {}) as Record<string, unknown>;
   const name = text(o.name, '自定义运载器', 32);
   const code = (/^[A-Za-z][\w-]{0,9}/.exec(name)?.[0] ?? 'custom').toLowerCase();
+  const recovery = o.recovery === 'rtls' || o.recovery === 'downrange' ? o.recovery : null;
   return {
     id: code,
     name,
@@ -269,5 +301,7 @@ export function sanitizeLauncher(raw: unknown): LauncherConfig | null {
     fairing: { mass: num(fr.mass, 100, 1e4, 1800), length: num(fr.length, 3, 25, 10.5), diameter: num(fr.diameter, 1.2, 9, Math.max(diameter, 2.2)) },
     maxQ: num(o.maxQ, 15000, 90000, 38000),
     maxG: num(o.maxG, 2.5, 9, 4.5),
+    recovery: recovery && canRecover({ stages, boosters }) ? recovery : null,
+    livery: LIVERY_IDS.includes(o.livery as LiveryId) ? (o.livery as LiveryId) : 'classic',
   };
 }

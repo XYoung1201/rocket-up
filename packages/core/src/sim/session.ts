@@ -96,8 +96,14 @@ export class Session {
     });
   }
 
+  private newSim() {
+    const sim = new MissionSim(this.cfg);
+    sim.setRecoverySite(this.plan?.recovery?.site ?? null);
+    return sim;
+  }
+
   private rebuild() {
-    this.sim = new MissionSim(this.cfg);
+    this.sim = this.newSim();
     this.history = [];
     this.nextHist = -Infinity;
     this.lastEventId = 0;
@@ -114,7 +120,7 @@ export class Session {
       if (seq !== this.planSeq) return;
       this.plan = plan;
       this.cfg.kickDeg = plan.kickDeg;
-      if (this.sim.phase === 'PRELAUNCH') this.sim = new MissionSim(this.cfg);
+      if (this.sim.phase === 'PRELAUNCH') this.sim = this.newSim();
       this.send({ type: 'plan', plan, config: this.cfg });
     } catch (e) {
       if (seq === this.planSeq) this.send({ type: 'error', message: `规划失败：${(e as Error).message}` });
@@ -239,6 +245,7 @@ export class Session {
     if (s.phase === 'ASCENT') return 50;
     if (s.rocket.engineOn || s.sat?.burning) return 50;
     if (s.sat?.reentry) return 20;
+    if (s.recovery && !s.recovery.settled) return 50;
     return 10000;
   }
 

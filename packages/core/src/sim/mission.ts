@@ -21,6 +21,7 @@ import { sunPosition, moonPosition, illumination } from '../env/ephemeris';
 import { magneticFieldEci } from '../env/magnetic';
 import { elementsToRv, rvToElements, timeToTrueAnomaly } from '../orbit/elements';
 import { planLunarTransfer, planEscape, lunarCorrection, PLANETS, type PlanetId } from '../orbit/transfer';
+import { RecoveryFlight, planRecoveryFlight, recoveryReserveKg, standbyRecoverySnapshot, type RecoveryInit } from './recovery';
 import { LauncherSpec, buildLauncherSpec, dragCoefficient, LAUNCH_SITES, FUELS } from '../vehicle/launcher';
 import { massProperties, wheelAxes, facets, SatelliteConfig } from '../vehicle/spacecraft';
 import { ClosedLoopGuidance, BurnSegment, launchAzimuth, insertionTarget } from '../vehicle/guidance';
@@ -29,7 +30,7 @@ import {
 } from '../attitude/adcs';
 import { gravityGradientTorque, aeroForceTorque, srpForceTorque, magneticTorque } from '../attitude/disturbance';
 import { Mekf, GyroModel } from '../attitude/estimation';
-import type { CompanionSpec, TransferKind,
+import type { CompanionSpec, TransferKind, RecoveryInfo, RecoveryMilestone, SequenceStep,
   MissionConfig, Phase, SimEvent, EventLevel, EventDomain, Telemetry, RocketSnap, SatSnap, DebrisSnap, StationSnap, ManeuverPlan, ManeuverRequest, Command, VehicleGeometry,
 } from './types';
 
@@ -98,7 +99,18 @@ export interface AscentPlan {
   profile: { t: number; alt: number; vel: number; q: number; accel: number }[];
   dvBudget: number;
   message: string;
+  recovery: RecoveryInfo | null;
+  /** 预测的动作时序（起飞至入轨 / 回收着陆），按时间升序 */
+  sequence: SequenceStep[];
 }
+
+const RECOVERY_ACTIONS: Record<RecoveryMilestone['key'], string> = {
+  grid: '栅格舵展开', bbign: '返场点火', bbcut: '返场关机', entryign: '再入点火', entrycut: '再入关机', landign: '着陆点火', legs: '支腿展开', land: '芯一级着陆', fail: '回收失败',
+};
+/** 时序链显示的主箭动作；stage 级动作按级名生成 */
+const ASCENT_ACTIONS: Record<string, string> = {
+  liftoff: '起飞', pitch: '程序转弯', mach1: '突破音速', maxq: '最大动压', beco: '助推关机', bsep: '助推分离', fairing: '抛整流罩', seco: '末级关机', burn2: '二次点火', seco2: '二次关机', parking: '停泊轨道', orbit: '入轨',
+};
 
 export class MissionSim {
   cfg: MissionConfig;
@@ -135,6 +147,13 @@ export class MissionSim {
   xfer: { kind: TransferKind; stage: 'parking' | 'burn' | 'cruise' | 'done'; tIgn: number; tArr: number; energy: number; miss: number | null; minMoon: number; prevMoon: number; flags: Set<string> } | null = null;
   /** 卫星再入解体或箭体坠毁的结局记录，供界面弹窗总结。 */
   breakup: Telemetry['breakup'] = null;
+  /** 分离后独立飞行的可回收芯一级 */
+  recovery: RecoveryFlight | null = null;
+  private recoverySite: RecoveryInfo['site'] | null = null;
+  private recoveryLogged = 0;
+  /** 无头规划时记录分离状态，用于随后推演回收 */
+  private sepInit: RecoveryInit | null = null;
+  private actions: { t: number; key: string }[] = [];
   pilot = { on: false, input: [0, 0, 0] as Vec3, throttle: 1, dir: null as Vec3 | null, satBurn: false };
 
   constructor(cfg: MissionConfig, opts: { headless?: boolean } = {}) {
@@ -194,6 +213,8 @@ export class MissionSim {
       })),
       boosters: s.boosters ? { count: s.boosters.count, engines: s.boosters.engines, length: s.boosters.length, diameter: s.boosters.diameter, fuel: s.boosters.fuel, solid: s.boosters.solid, flame: FUELS[s.boosters.fuel].flame, flameCore: FUELS[s.boosters.fuel].flameCore } : null,
       fairing: { length: s.fairing.length, diameter: s.fairing.diameter },
+      recovery: s.recovery,
+      livery: this.cfg.launcher.livery ?? 'classic',
       satellite: { bus: sc.bus, wingLength: sc.wing.length, wingWidth: sc.wing.width, wingCount: sc.wing.count },
     };
   }
@@ -498,9 +519,11 @@ export class MissionSim {
     // 分离事件在 rocketStep 的 RK4 步末发生。新分离体已处于 t+dt，再积分会超前一整步。
     const debrisCount = this.debris.length;
     const hadSatellite = !!this.sat;
+    const core = this.recovery;
     if (this.phase === 'ASCENT' || this.phase === 'COAST') this.rocketStep(dt);
     if (hadSatellite) this.satStep(dt);
     this.debrisStep(dt, debrisCount);
+    if (core) this.recoveryStep(core, dt);
     if (this.companions.length) this.companionStep(dt);
     if (this.xfer && !this.headless) this.transferWatch();
     this.t += dt;
@@ -1055,6 +1078,13 @@ export class MissionSim {
       }
       this.log('major', 'launch', 'fairing', `T+${this.t.toFixed(1)} s 整流罩分离（高度 ${(alt / 1000).toFixed(1)} km）`);
     }
+    // 可回收芯一级：留足回收推进剂后提前关机
+    if (sp.recovery && R.stage === 0 && R.engineOn && R.prop[0] <= recoveryReserveKg(sp)) {
+      R.engineOn = false;
+      R.throttle = 0;
+      this.log('major', 'launch', 'meco0', `T+${this.t.toFixed(1)} s ${sp.stages[0].name}关机（预留 ${(R.prop[0] / 1000).toFixed(1)} t 回收推进剂）`);
+      this.scheduleOnce('stagesep0', this.t + 2.0);
+    }
     // 当前级燃尽
     const st = sp.stages[R.stage];
     if (st && R.engineOn && R.prop[R.stage] <= 0) {
@@ -1076,7 +1106,8 @@ export class MissionSim {
     if (this.dueOnce(`stagesep${R.stage}`)) {
       const spent = sp.stages[R.stage];
       const xb = qRotate(R.q, [1, 0, 0]);
-      this.spawnDebris('stage', R.stage, addScaled(R.r, xb, -spent.length * 0.6), addScaled(R.v, xb, -1.5), R.q, spent.dryMass, Math.PI * (spent.diameter / 2) ** 2 * 1.5, `${spent.name}残骸`);
+      if (R.stage === 0 && sp.recovery) this.releaseCore(xb);
+      else this.spawnDebris('stage', R.stage, addScaled(R.r, xb, -spent.length * 0.6), addScaled(R.v, xb, -1.5), R.q, spent.dryMass, Math.PI * (spent.diameter / 2) ** 2 * 1.5, `${spent.name}残骸`);
       R.stage++;
       this.log('major', 'launch', `sep${R.stage}`, `T+${this.t.toFixed(1)} s 级间分离（高度 ${(alt / 1000).toFixed(1)} km，速度 ${(norm(R.v) / 1000).toFixed(2)} km/s）`);
       this.scheduleOnce(`ignite${R.stage}`, this.t + 2.5);
@@ -1108,6 +1139,41 @@ export class MissionSim {
     }
     // 入轨后分离载荷
     if (this.orbitAchievedT >= 0 && R.payload && this.t - this.orbitAchievedT > 30 && !this.headless) this.separatePayload();
+  }
+
+  /** 芯一级分离：转入独立的回收飞行 */
+  private releaseCore(xb: Vec3) {
+    const R = this.rocket, s = this.spec.stages[0], sepT = this.t + this.stepDt;
+    const init: RecoveryInit = {
+      mode: this.spec.recovery!, sepT, jdAtSep: this.jd0 + sepT / 86400,
+      r: [...R.r], v: addScaled(R.v, xb, -3), q: [...R.q], propAtSep: R.prop[0], dryMass: s.dryMass, diameter: s.diameter, stageLength: s.length,
+      thrustVac: s.thrustVac, engines: s.engines, ispVac: s.ispVac, siteLatDeg: this.site.lat, siteLonDeg: this.site.lon, siteAltM: this.site.alt, site: null,
+    };
+    if (this.headless) {
+      this.sepInit = init;
+      return;
+    }
+    // 用真实分离状态重新求一次着陆场，弹道回收的驳船才能停在实际落点。
+    const { info, aim } = planRecoveryFlight(init);
+    this.recoverySite = info.site;
+    this.recovery = new RecoveryFlight({ ...init, site: info.site, aim });
+    this.recoveryLogged = 0;
+    this.log('major', 'launch', 'recsep', `芯一级转入${init.mode === 'rtls' ? '返场' : '下行'}回收，剩余推进剂 ${(init.propAtSep / 1000).toFixed(1)} t，目标${info.site.label}`);
+  }
+
+  private recoveryStep(core: RecoveryFlight, dt: number) {
+    core.step(dt);
+    for (; this.recoveryLogged < core.milestones.length; this.recoveryLogged++) {
+      const m = core.milestones[this.recoveryLogged], at = core.sepT + m.t;
+      if (m.key === 'land') this.log('success', 'launch', 'rec-land', `T+${at.toFixed(0)} s ${core.message}，落点偏差 ${core.snapshot(this.theta()).distanceToSite.toFixed(0)} m`, at);
+      else if (m.key === 'fail') this.log('warn', 'launch', 'rec-fail', `T+${at.toFixed(0)} s 芯一级${core.message}`, at);
+      else this.log('major', 'launch', `rec-${m.key}`, `T+${at.toFixed(1)} s 芯一级${RECOVERY_ACTIONS[m.key]}`, at);
+    }
+  }
+
+  /** 供会话在规划完成后告知着陆场位置，分离前即可布置场坪 */
+  setRecoverySite(site: RecoveryInfo['site'] | null) {
+    this.recoverySite = site;
   }
 
   private targetPlaneNormal(): Vec3 {
@@ -1872,6 +1938,7 @@ export class MissionSim {
   }
 
   private log(level: EventLevel, domain: EventDomain, key: string, text: string, at = this.t) {
+    if (this.headless) this.actions.push({ t: at, key });
     if (this.headless && level !== 'fail' && level !== 'success') return;
     this.events.push({ id: this.evId++, t: at, key, text, level, domain });
     if (this.events.length > 600) this.events.splice(0, this.events.length - 600);
@@ -1950,6 +2017,7 @@ export class MissionSim {
       pilot: { on: this.pilot.on, input: this.pilot.input, throttle: this.pilot.throttle },
       breakup: this.breakup,
       transfer: this.transferSnap(),
+      recovery: this.recovery ? this.recovery.snapshot(th) : this.spec.recovery && this.recoverySite && R.payload ? standbyRecoverySnapshot(this.spec.recovery, this.recoverySite) : null,
       companions: this.companions.map((c) => {
         const g = eciToGeodetic(c.r, th);
         const el = rvToElements(c.r, c.v);
@@ -2039,6 +2107,24 @@ export class MissionSim {
 
   /* ================= 无头上升段规划（转弯角寻优）================= */
 
+  private predictedSequence(recovery: RecoveryInfo | null): SequenceStep[] {
+    const out: SequenceStep[] = [];
+    const stages = this.spec.stages;
+    if (!stages[0].solid) out.push({ t: -3, key: 'ignite', label: `${stages[0].name}点火`, who: 'rocket' });
+    const seen = new Set<string>();
+    for (const a of this.actions) {
+      if (seen.has(a.key)) continue;
+      const m = /^(meco|sep|ign)(\d)$/.exec(a.key);
+      const i = m ? +m[2] : 0;
+      const label = m ? (m[1] === 'meco' ? `${stages[i].name}关机` : m[1] === 'ign' ? `${stages[i].name}点火` : i === 1 ? '一二级分离' : `${stages[i - 1].name}分离`) : ASCENT_ACTIONS[a.key];
+      if (!label) continue;
+      seen.add(a.key);
+      out.push({ t: a.t, key: a.key, label, who: 'rocket' });
+    }
+    if (recovery && this.sepInit) for (const m of recovery.milestones) out.push({ t: this.sepInit.sepT + m.t, key: `rec-${m.key}`, label: RECOVERY_ACTIONS[m.key], who: 'core' });
+    return out.sort((a, b) => a.t - b.t);
+  }
+
   static planAscent(cfg: MissionConfig): AscentPlan {
     const run = (kickDeg: number) => {
       const sim = new MissionSim({ ...cfg, kickDeg, countdown: 0.1, env: { ...cfg.env } }, { headless: true });
@@ -2053,12 +2139,14 @@ export class MissionSim {
       const ok = sim.orbitAchievedT >= 0 && sim.result.status === 'success';
       const el = rvToElements(R.r, R.v);
       const score = ok ? R.prop[last] : -1e6 + Math.max(-1e6, el.hp / 10);
-      return { sim, ok, score, el, propLeft: R.prop[last] };
+      return { k: kickDeg, sim, ok, score, el, propLeft: R.prop[last] };
     };
+    const all: ReturnType<typeof run>[] = [];
     let best = { k: 3, score: -Infinity, res: null as ReturnType<typeof run> | null };
     const grid = [0.3, 0.6, 1.0, 1.5, 2.0, 2.6, 3.3, 4.2, 5.2, 6.5, 8.0, 10, 12.5, 15];
     for (const k of grid) {
       const r = run(k);
+      all.push(r);
       if (r.score > best.score) best = { k, score: r.score, res: r };
     }
     // 黄金分割细化
@@ -2068,12 +2156,27 @@ export class MissionSim {
     for (let it = 0; it < 6; it++) {
       const c = b - gr * (b - a), d = a + gr * (b - a);
       const rc = run(c), rd = run(d);
+      all.push(rc, rd);
       if (rc.score > best.score) best = { k: c, score: rc.score, res: rc };
       if (rd.score > best.score) best = { k: d, score: rd.score, res: rd };
       if (rc.score > rd.score) b = d;
       else a = c;
     }
-    const res = best.res!;
+    let res = best.res!;
+    // 芯一级回收：余量最大的弹道若收不回来，就在能入轨的候选里按余量依次找一条能回收的。
+    let recovery: RecoveryInfo | null = null;
+    if (res.ok && res.sim.sepInit) {
+      recovery = planRecoveryFlight(res.sim.sepInit).info;
+      if (!recovery.success) {
+        for (const r of all.filter((x) => x.ok && x !== res && x.sim.sepInit).sort((x, y) => y.score - x.score).slice(0, 8)) {
+          const alt = planRecoveryFlight(r.sim.sepInit!).info;
+          if (!alt.success) continue;
+          res = r;
+          recovery = alt;
+          break;
+        }
+      }
+    }
     const sim = res.sim;
     const spec = sim.spec;
     // 理想 Δv 预算
@@ -2097,21 +2200,27 @@ export class MissionSim {
         m -= s.propellant + s.dryMass;
       }
     } else {
-      for (const s of spec.stages) {
-        dv += s.ispVac * G0 * Math.log(m / (m - s.propellant));
+      for (const [k, s] of spec.stages.entries()) {
+        const used = s.propellant - (k === 0 ? recoveryReserveKg(spec) : 0);
+        dv += s.ispVac * G0 * Math.log(m / (m - used));
         m -= s.propellant + s.dryMass;
       }
     }
+    const recText = !recovery ? '' : recovery.success
+      ? `；芯一级落${recovery.site.label}，余量 ${(recovery.fuelLeftKg / 1000).toFixed(1)} t`
+      : `；芯一级回收预计失败（${recovery.note.replace('回收失败：', '')}）`;
     return {
-      kickDeg: best.k,
+      kickDeg: res.k,
       success: res.ok,
+      recovery,
+      sequence: sim.predictedSequence(recovery),
       propMargin: res.propLeft,
       insertionT: sim.orbitAchievedT,
       azimuthDeg: sim.az * RAD,
       profile: sim.ascentLog,
       dvBudget: dv,
       message: res.ok
-        ? `规划成功：转弯角 ${best.k.toFixed(2)}°，预计 T+${sim.orbitAchievedT.toFixed(0)} s 入轨，末级余量 ${res.propLeft.toFixed(0)} kg`
+        ? `规划成功：转弯角 ${res.k.toFixed(2)}°，预计 T+${sim.orbitAchievedT.toFixed(0)} s 入轨，末级余量 ${res.propLeft.toFixed(0)} kg${recText}`
         : `运载能力不足：最优方案近地点仅 ${(res.el.hp / 1000).toFixed(0)} km，请减小载荷或降低目标轨道`,
     };
   }

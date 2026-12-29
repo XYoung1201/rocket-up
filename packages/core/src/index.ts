@@ -15,5 +15,6 @@ export * from './attitude/estimation';
 export * from './sim/types';
 export * from './sim/mission';
 export * from './sim/presets';
+export * from './sim/recovery';
 export * from './sim/session';
 export * from './orbit/transfer';

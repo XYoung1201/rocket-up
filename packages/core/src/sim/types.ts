@@ -1,5 +1,5 @@
 import type { Quat, Vec3 } from '../math';
-import type { LauncherConfig } from '../vehicle/launcher';
+import type { LauncherConfig, LiveryId, RecoveryMode } from '../vehicle/launcher';
 import type { SatelliteConfig } from '../vehicle/spacecraft';
 import type { AdcsSettings, AttMode, ControlLaw } from '../attitude/adcs';
 
@@ -101,6 +101,88 @@ export interface DebrisSnap {
   alt: number;
   /** 分离时的质点参考位置（箭体坐标，m）与姿态。渲染端用它把质点衔接到实际装配位置。 */
   release?: { t: number; point: Vec3; q: Quat };
+}
+
+export type RecoveryPhase = 'STANDBY' | 'SEP' | 'BOOSTBACK' | 'COAST' | 'ENTRY' | 'LANDING' | 'LANDED' | 'FAILED';
+
+export interface RecoverySite {
+  lat: number; // deg
+  lon: number;
+  alt: number; // m
+  type: 'land' | 'sea';
+  label: string;
+  downrangeKm: number;
+}
+
+export interface RecoveryMilestone {
+  key: 'grid' | 'bbign' | 'bbcut' | 'entryign' | 'entrycut' | 'landign' | 'legs' | 'land' | 'fail';
+  /** 相对芯一级分离的时间 s */
+  t: number;
+}
+
+/** 规划得到的回收方案摘要 */
+export interface RecoveryInfo {
+  mode: RecoveryMode;
+  success: boolean;
+  site: RecoverySite;
+  reserveKg: number;
+  propAtSepKg: number;
+  fuelUsedKg: number;
+  fuelLeftKg: number;
+  boostbackDv: number;
+  entryDv: number;
+  landingDv: number;
+  totalDv: number;
+  flightTimeS: number;
+  sepAltKm: number;
+  sepSpeedKmS: number;
+  impactErrM: number;
+  note: string;
+  milestones: RecoveryMilestone[];
+}
+
+/** 芯一级回收遥测 */
+export interface RecoverySnap {
+  mode: RecoveryMode;
+  /** 分离后为 true；分离前只提供着陆场位置 */
+  active: boolean;
+  phase: RecoveryPhase;
+  t: number;
+  r: Vec3;
+  v: Vec3;
+  q: Quat;
+  alt: number; // m
+  lat: number;
+  lon: number;
+  speed: number; // 相对大气 m/s
+  downrange: number; // km
+  prop: number;
+  prop0: number;
+  propUsed: number;
+  engineOn: boolean;
+  enginesOn: number;
+  throttle: number;
+  rcsOn: boolean;
+  rcsTorque: Vec3;
+  grid: number;
+  /** 四片栅格舵偏角 rad */
+  gridDefl: number[];
+  legs: number;
+  landed: boolean;
+  failed: boolean;
+  settled: boolean;
+  distanceToSite: number; // m
+  message: string;
+  site: RecoverySite;
+}
+
+/** 规划时预测的一个飞行动作，供动作时序链显示 */
+export interface SequenceStep {
+  t: number;
+  key: string;
+  label: string;
+  /** 所属对象：主箭或回收中的芯一级 */
+  who: 'rocket' | 'core';
 }
 
 export interface RocketSnap {
@@ -275,6 +357,7 @@ export interface Telemetry {
   maneuvers: ManeuverPlan[];
   stepDt: number;
   result: { status: 'pending' | 'success' | 'partial' | 'failed'; text: string };
+  recovery: RecoverySnap | null;
 }
 
 export interface VehicleGeometry {
@@ -283,5 +366,7 @@ export interface VehicleGeometry {
   stages: { name: string; length: number; diameter: number; fuel: string; engines: number; solid: boolean; vacuum: boolean; flame: string; flameCore: string }[];
   boosters: { count: number; engines: number; length: number; diameter: number; fuel: string; solid: boolean; flame: string; flameCore: string } | null;
   fairing: { length: number; diameter: number };
+  recovery: RecoveryMode | null;
+  livery: LiveryId;
   satellite: { bus: Vec3; wingLength: number; wingWidth: number; wingCount: number };
 }
