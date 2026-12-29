@@ -128,6 +128,18 @@ export class LaunchSite {
     this.effects.update(t, clock, day, enabled);
     if (lift < 6000) this.apron.update(t, day, sun, this.enu, thrust / (1 + Math.pow(lift / 79, 2)), enabled);
   }
+  /** 把地固系场景坐标落到近景地形表面。超出近景地皮时返回 null。 */
+  surfaceAt(ecef: T.Vector3) {
+    const local = ecef.clone().sub(this.padEcef).applyQuaternion(this.enu.quaternion.clone().invert()).multiplyScalar(1000);
+    if (Math.hypot(local.x, local.z) > 8500) return null;
+    const ray = new T.Raycaster(new T.Vector3(local.x, 6000, local.z), new T.Vector3(0, -1, 0));
+    const world = this.ground.matrixWorld.clone();
+    this.ground.matrixWorld.identity();
+    const hit = ray.intersectObject(this.ground, false)[0];
+    this.ground.matrixWorld.copy(world);
+    return hit ? hit.point.multiplyScalar(0.001).applyQuaternion(this.enu.quaternion).add(this.padEcef) : null;
+  }
+
   setRange(camera: T.Camera, near = true) {
     const d = camera.position.distanceTo(this.frame.position);
     this.frame.visible = near && d < 19;

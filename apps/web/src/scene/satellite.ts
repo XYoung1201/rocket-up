@@ -192,6 +192,10 @@ export class SatelliteModel {
   axes = new T.Group();
   private arrows: Record<string, T.ArrowHelper> = {};
   private wings: Wing[] = [];
+  /** 再入时太阳翼烧蚀脱落 */
+  setWings(on: boolean) {
+    for (const w of this.wings) w.drive.visible = on;
+  }
   private jet: Exhaust;
   private rcs: { axis: number; sign: number; jet: Exhaust }[] = [];
 

@@ -432,6 +432,30 @@ export class FlightCamera {
     this.aim(target, tangent, viewHeight, frame);
   }
 
+  /** 坠地后镜头退到爆炸之外，仍可拖动环视和缩放。 */
+  protected frameWreck(point: T.Vector3, velocity: Vec3, center: T.Vector3, scale: number, age: number) {
+    const cam = this.camera;
+    const frame = this.aperture(0);
+    const up = point.clone().sub(center).normalize();
+    const fwd = eciDir(velocity);
+    fwd.addScaledVector(up, -fwd.dot(up));
+    if (fwd.lengthSq() < 1e-7) fwd.set(up.z, 0, -up.x);
+    fwd.normalize();
+    const right = new T.Vector3().crossVectors(fwd, up).normalize();
+    const el = Math.max(0.13, this.el);
+    const range = scale * KM * (4.6 + 2.6 * (1 - Math.exp(-age * 0.7))) * clamp(this.zoom, 0.4, 5);
+    const target = point.clone().addScaledVector(up, scale * KM * (0.55 + 0.75 * (1 - Math.exp(-age * 0.45))));
+    cam.position
+      .copy(target)
+      .addScaledVector(fwd, range * Math.cos(el) * Math.cos(this.az))
+      .addScaledVector(right, range * Math.cos(el) * Math.sin(this.az))
+      .addScaledVector(up, range * Math.sin(el));
+    const jolt = Math.exp(-age * 1.9) * scale * KM * 0.045;
+    target.addScaledVector(up, jolt * Math.sin(age * 61)).addScaledVector(right, jolt * Math.sin(age * 47 + 1));
+    cam.up.copy(up);
+    this.aim(target, Math.tan(T.MathUtils.degToRad(22)), Math.min(frame.height, frame.width * 1.05), frame);
+  }
+
   private aim(target: T.Vector3, tangent: number, viewHeight: number, frame: { dx: number; dy: number }) {
     const cam = this.camera;
     this.focusPos.copy(target);

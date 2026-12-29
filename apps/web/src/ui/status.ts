@@ -87,7 +87,7 @@ export const recoveryPhase = (r: RecoverySnap) =>
   ({
     STANDBY: '待分离',
     SEP: '分离调姿',
-    BOOSTBACK: '返场点火',
+    BOOSTBACK: r.engineOn ? '返场点火' : '滑行返回',
     COAST: '惯性滑行',
     ENTRY: r.engineOn ? '再入点火' : '气动减速',
     LANDING: '着陆点火',

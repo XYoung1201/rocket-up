@@ -2,8 +2,8 @@
 import * as THREE from 'three';
 import { FramePipeline } from './pipeline';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { Telemetry, Vec3, DebrisSnap } from '@rocket-up/core';
-import { DEG, eciToEcef, geodeticToEcef, norm } from '@rocket-up/core';
+import type { Telemetry, Vec3, DebrisSnap, SatSnap } from '@rocket-up/core';
+import { DEG, ecefToEci, ecefToGeodetic, eciToEcef, geodeticToEcef, norm } from '@rocket-up/core';
 import { store, lerpV, slerpQ, hermiteR } from '../net';
 import { EarthSystem, cameraAltitude, planetOccludes, R as RE } from './earth';
 import { RocketModel } from './rocket';
@@ -21,6 +21,8 @@ import { releaseGas } from './release';
 import { CompanionLayer } from './companions';
 import { ReturningCore } from './returning';
 import { StormEffects, storm } from './storm';
+import { Blast } from './blast';
+import { ReentryGlow } from './reentry';
 import { ClimateModel } from '../ui/climate';
 
 export type { CamMode } from './camera';
@@ -66,6 +68,18 @@ export class World extends FlightCamera {
   private orbitLine: THREE.Line;
   readonly climate = new ClimateModel();
   readonly storm = new StormEffects();
+  readonly blast = new Blast();
+  /** 芯一级着陆失败，可能与主箭坠地同时出现 */
+  readonly coreBlast = new Blast();
+  private fireLight = new THREE.PointLight(0xffa04c, 0, 1.2, 1.7);
+  readonly entry = new ReentryGlow();
+  /** 爆炸声的触发回调，参数为到相机的距离 m */
+  onBlast: (distance: number) => void = () => {};
+  /** 卫星解体后遥测不再下传星体，用最后的状态维持取景 */
+  private lost: SatSnap | null = null;
+  /** 箭体落点，地固系 m */
+  private wreck: Vec3 | null = null;
+  private wreckNear = false;
   /** 相机处的雨声与风声强度 0..1 */
   rainLevel = 0;
   windLevel = 0;
@@ -114,7 +128,7 @@ export class World extends FlightCamera {
     this.scene.environment = pm.fromScene(studio, 0.04).texture;
     studio.dispose();
     pm.dispose();
-    this.scene.add(this.rocket.root, this.satGhost, this.engineLight, this.storm.group);
+    this.scene.add(this.rocket.root, this.satGhost, this.engineLight, this.storm.group, this.blast.frame, this.coreBlast.frame, this.entry.group, this.fireLight);
     this.core = new ReturningCore(this.scene);
     this.satGhost.visible = false;
     this.rocket.root.scale.setScalar(KM);
@@ -219,6 +233,12 @@ export class World extends FlightCamera {
     this.orbitTrail.geometry.reset();
     this.previousTime = null;
     this.satDetached = false;
+    this.lost = null;
+    this.wreck = null;
+    this.blast.stop();
+    this.coreBlast.stop();
+    this.entry.reset();
+    this.sat.setWings(true);
     this.idle = 0;
     this.resetCamera();
   }
@@ -236,7 +256,7 @@ export class World extends FlightCamera {
     const delta = this.previousTime === null ? -1 : t - this.previousTime;
     this.previousTime = t;
     if (tm.phase === 'PRELAUNCH' && store.running) this.idle += dtReal;
-    const R =
+    let R =
       b.rocket && a.rocket
         ? {
             ...tm.rocket!,
@@ -250,7 +270,7 @@ export class World extends FlightCamera {
             boosterProp: THREE.MathUtils.lerp(a.rocket.boosterProp, b.rocket.boosterProp, f),
           }
         : tm.rocket;
-    const S =
+    const live =
       b.sat && a.sat
         ? {
             ...tm.sat!,
@@ -262,6 +282,14 @@ export class World extends FlightCamera {
             sada: THREE.MathUtils.lerp(a.sat.sada, b.sat.sada, f),
           }
         : tm.sat;
+    // 坠地后箭体随地球自转，落点固定在地面。
+    if (tm.breakup?.kind === 'rocket' && R) {
+      this.wreck ??= this.impactPoint(R.r, gmst);
+      R = { ...R, r: ecefToEci(this.wreck, gmst) };
+    }
+    const broken = tm.breakup?.kind === 'satellite';
+    if (live) this.lost = live;
+    const S = live ?? (broken ? this.lost : null);
     const C =
       b.recovery?.active && a.recovery?.active
         ? {
@@ -327,7 +355,8 @@ export class World extends FlightCamera {
       }
       eciToScene(S.r, focus, sat.root.position);
       bodyQuat(S.q, sat.root.quaternion);
-      sat.root.visible = this.mode !== 'orbit';
+      sat.root.visible = this.mode !== 'orbit' && !(broken && this.entry.age > 0.12);
+      sat.setWings(!S.reentry?.wings && !broken);
       sat.setDeploy(S.deploy, (S.sada * Math.PI) / 180);
       sat.setThrust(S.burning, S.rcsOn ? S.tauRcs : null, t);
       sat.vectors.visible = this.opts.vectors && !clean;
@@ -367,12 +396,13 @@ export class World extends FlightCamera {
       // 上升段主箭已在数百公里外，近景的装配体积和尾迹都不参与本机位。
       this.satGhost.visible = false;
     } else this.follow(this.site, rk, sat, R, S, center, dtReal, t, delta, age('booster'), age('fairing'));
+    if (this.wreck && R && !recovery && this.mode !== 'orbit' && this.mode !== 'solar') this.frameWreck(rk.root.position, R.v, center, this.blast.scale, this.blast.age);
     this.fitCanvas();
     // 两块近景地皮各自铺到十几公里外，只保留离镜头近的一块，避免远端互相叠出折面。
     const pads = this.site.frame.position;
     const landing = this.core.site?.frame.position;
     const atLanding = !!landing && this.camera.position.distanceTo(landing) < this.camera.position.distanceTo(pads);
-    this.site.setRange(this.camera, !atLanding);
+    this.site.setRange(this.camera, !atLanding && (!this.wreck || this.wreckNear || this.mode === 'orbit'));
     const camAlt = cameraAltitude(this.camera.position, center);
     this.updateClimate(dtReal, camAlt, atLanding);
     if (C)
@@ -382,6 +412,7 @@ export class World extends FlightCamera {
         this.camera, this.mode !== 'orbit' && this.mode !== 'solar', atLanding, this.climate.air, storm.value.z,
       );
     this.updateDebris(tm.debris, b, a, f, focus, t);
+    this.updateWreck(tm, C, R, S, center, gmst, sunDir, broken, dtReal);
     const fixed = R ? ecefScene(eciToEcef(R.r, gmst)) : null;
     this.exhaustTrail.update(
       R,
@@ -455,6 +486,48 @@ export class World extends FlightCamera {
       fn(this.renderer.domElement);
     }
     this.updateLabels(tm, center);
+  }
+
+  private impactPoint(r: Vec3, gmst: number): Vec3 {
+    const at = eciToEcef(r, gmst);
+    const p = this.site!.surfaceAt(ecefScene(at));
+    this.wreckNear = !!p;
+    // 判定坠地时箭体已略低于海平面，抬到地表，避免烟尘被地面切断。
+    const lift = 1 + (6 - ecefToGeodetic(at).alt) / norm(at);
+    return p ? [p.x / KM, -p.z / KM, p.y / KM] : [at[0] * lift, at[1] * lift, at[2] * lift];
+  }
+
+  /** 箭体或芯一级坠地爆炸，以及卫星再入。爆炸按真实时间推进，任务时钟停住后仍会播完。 */
+  private updateWreck(tm: Telemetry, C: Telemetry['recovery'], R: Telemetry['rocket'], S: SatSnap | null, center: THREE.Vector3, gmst: number, sun: THREE.Vector3, broken: boolean, dt: number) {
+    const { blast, coreBlast, entry, rocket, fireLight } = this;
+    const show = this.mode !== 'orbit' && this.mode !== 'solar';
+    const crash = tm.breakup?.kind === 'rocket' ? R : null;
+    const core = C?.failed ? C : null;
+    const run = (fx: Blast, r: Vec3 | undefined, height: number, sea: boolean) => {
+      if (!r) return fx.active && fx.stop();
+      const first = !fx.active;
+      if (first) fx.start(ecefScene(eciToEcef(r, gmst)), height, sea);
+      fx.update(first ? 0 : dt, center, gmst, sun, this.climate.air.wind, show);
+      if (first) this.onBlast(fx.frame.position.distanceTo(this.camera.position) * 1000);
+    };
+    run(blast, crash?.r, crash ? rocket.height - rocket.stageBase[crash.stage] : 0, false);
+    run(coreBlast, core?.r, rocket.stageTop[0] - rocket.stageBase[0], !!core && this.core.site!.isWater);
+    if (crash) rocket.root.visible = show && blast.age < 0.08;
+    if (core) this.core.root.visible = show && coreBlast.age < 0.08;
+    if (S?.reentry || broken) {
+      const v = eciDir(S?.v ?? [1, 0, 0]);
+      entry.update(dt, this.sat!.root.position, v, S?.reentry?.heat ?? 0, Math.hypot(...this.sat!.bus) * 0.62, broken, show);
+    } else if (entry.group.visible) entry.reset();
+    const fire = blast.glow > coreBlast.glow ? blast : coreBlast;
+    if (entry.glow > 0) {
+      fireLight.position.copy(entry.source);
+      fireLight.distance = 0.06;
+      fireLight.intensity = entry.glow;
+    } else {
+      fireLight.position.copy(fire.frame.position).addScaledVector(fire.frame.position.clone().sub(center).normalize(), fire.scale * 0.45 * KM);
+      fireLight.distance = 1.2;
+      fireLight.intensity = fire.glow;
+    }
   }
 
   /** 天气只作用在对流层内：雨幕限于云底以下，云量随相机升高淡出。 */

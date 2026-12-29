@@ -50,11 +50,13 @@ export class SequenceBar {
     if (step) this.seek(step);
   }
 
+  private arrive: SequenceStep['who'] = 'rocket';
   private seek(step: SequenceStep) {
     const tm = store.tm;
     if (!tm || !store.connected || tm.phase === 'PRELAUNCH' || tm.phase === 'FAILED') return;
     if (step.t - tm.t <= LEAD + 1) return;
     this.goal = step.t - LEAD;
+    this.arrive = step.who;
     this.asked = 0;
     if (!store.running) store.control('resume');
     this.say(`快进到「${step.label}」前 ${LEAD} 秒`);
@@ -75,7 +77,11 @@ export class SequenceBar {
   private drive(tm: Telemetry) {
     if (this.goal === null) return;
     const left = this.goal - tm.t;
-    if (left <= 0 || tm.phase === 'FAILED') return this.stop();
+    if (left <= 0 || tm.phase === 'FAILED') {
+      // 出发时芯一级可能还没分离，只能先看着陆场。到达后按当时的状态再选一次机位。
+      if (left <= 0 && this.arrive === 'core') this.view('core');
+      return this.stop();
+    }
     // 快进途中手动调了倍率或暂停，就把控制权还给使用者。
     if (this.asked && performance.now() - this.askedAt > 700 && (store.warp !== this.asked || !store.running)) {
       this.goal = null;

@@ -139,7 +139,8 @@ export class ReturningCore {
       this.ignition[i] ??= t;
       contact = Math.max(contact, jet.update(rec.throttle, vacuum, t, t - this.ignition[i], clearance));
     });
-    this.wash = firing ? contact : 0;
+    // 场坪湿透后扬不起多少尘。
+    this.wash = firing ? contact * (1 - 0.6 * (weather?.rain ?? 0)) : 0;
 
     const spec = rocket.geom.stages[0];
     if (firing) {

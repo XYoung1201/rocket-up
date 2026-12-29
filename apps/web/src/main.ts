@@ -20,6 +20,7 @@ installSymbols();
 const world = new World($<HTMLCanvasElement>('gl'));
 (window as unknown as { __ru: unknown }).__ru = { world, store };
 const panel = new Flyout(world);
+world.onBlast = (d) => deck.explosion(d);
 world.storm.onStrike = (d, k) => deck.thunder(d, k);
 const data = new Instruments();
 const overview = new Overview();
@@ -28,7 +29,9 @@ const ending = new Ending();
 const sequence = new SequenceBar(
   (who) => {
     const onCore = overview.onCore();
-    if (who === 'core' && !onCore) choose(store.tm?.recovery?.active ? 'core' : 'landing');
+    const core = store.tm?.recovery;
+    // 芯一级还在高空时，着陆场机位里看不到它。
+    if (who === 'core' && (!onCore || (world.mode === 'landing' && core?.active && core.alt > 5000))) choose(core?.active ? 'core' : 'landing');
     else if (who === 'rocket' && onCore) choose(store.tm?.sat ? 'sat' : 'chase');
   },
   (m) => overview.notify(m, true),

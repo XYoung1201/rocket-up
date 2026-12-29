@@ -700,7 +700,7 @@ function stageCard(
     { class: 'mnv' },
     h('b', { text: name }),
     h('span', { class: 'st', text: FUEL_NAMES[fuel] ?? fuel }),
-    h('small', { text: `${engines} × ${f(thrust / 1000, 0)} kN · ${cycle}${restarts ? ` · 可再启动 ${restarts} 次` : ''}` }),
+    h('small', { text: `${engines} × ${f(thrust / 1000, 0)} kN · ${CYCLES[cycle as EngineCycle]?.name ?? cycle}${restarts ? ` · 可再启动 ${restarts} 次` : ''}` }),
     h('small', { text: `${f(prop / 1000, 1)} t${dry ? ` / ${f(dry / 1000, 1)} t` : ''}` }),
   );
 }

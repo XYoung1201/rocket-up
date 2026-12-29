@@ -6,18 +6,23 @@ import { h } from './dom';
 export class Ending {
   private dialog = document.getElementById('endModal') as HTMLDialogElement;
   private shown = false;
+  private due = 0;
   constructor() {
     this.dialog.addEventListener('close', () => {
       if (this.dialog.returnValue === 'reset') store.control('reset');
     });
     store.on('reset', () => {
       this.shown = false;
+      this.due = 0;
       if (this.dialog.open) this.dialog.close();
     });
   }
   update(tm: Telemetry) {
     const b = tm.breakup;
     if (!b || this.shown) return;
+    // 先让爆炸或解体的画面播完主要部分，再弹出总结。
+    this.due ||= performance.now() + 6500;
+    if (performance.now() < this.due) return;
     this.shown = true;
     const sat = b.kind === 'satellite';
     document.getElementById('endTitle')!.textContent = sat ? '卫星再入解体' : '箭体坠毁';

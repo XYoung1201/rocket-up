@@ -299,6 +299,18 @@ export class SoundDeck {
     for (let i = 0; i < 4; i++) this.burst(t + i * (0.2 + 0.5 * Math.random()), 1.6 + 1.6 * far, 'lowpass', 260 - 150 * far - i * 15, (1.7 - far) * strength * 0.8 ** i);
   }
 
+  /** 坠地爆炸：冲击声、低频轰鸣与零星残骸落地，按距离延迟并减弱。 */
+  explosion(distance: number) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    const t = ctx.currentTime + Math.min(8, distance / 340);
+    const k = 1 / (1 + distance / 2500);
+    this.burst(t, 0.4, 'highpass', 500, 0.7 * k);
+    this.burst(t, 1.4, 'lowpass', 420, 2.2 * k);
+    this.burst(t + 0.08, 4.5, 'lowpass', 110, 3 * k);
+    for (let i = 0; i < 7; i++) this.burst(t + 1.6 + Math.random() * 3.4, 0.16, 'bandpass', 500 + 1500 * Math.random(), 0.3 * k);
+  }
+
   private coreSpeed = 0;
   private lastHiss = 0;
   /** 冷气姿控喷嘴：短促的高频气流声。 */
