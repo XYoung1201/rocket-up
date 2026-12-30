@@ -244,15 +244,15 @@ function tabCapsule(): Tab {
 function tabLunar(): Tab {
   const kv = kvGrid([
     { k: 'phase', label: '飞行阶段' },
-    { k: 'alt', label: '月面高度', unit: 'km' },
+    { k: 'alt', label: '离地高度', unit: 'km' },
     { k: 'vv', label: '垂直速度', unit: 'm/s' },
     { k: 'vh', label: '水平速度', unit: 'm/s' },
-    { k: 'hp', label: '近月点', unit: 'km' },
-    { k: 'ha', label: '远月点', unit: 'km' },
+    { k: 'hp', label: '近心点', unit: 'km' },
+    { k: 'ha', label: '远心点', unit: 'km' },
     { k: 'a', label: '推力加速度', unit: 'm/s²' },
     { k: 'dv', label: '已用 Δv', unit: 'm/s' },
     { k: 'sun', label: '太阳高度角', unit: '°' },
-    { k: 'll', label: '月面位置', wide: true },
+    { k: 'll', label: '星下点', wide: true },
   ]);
   const thr = bar('hot');
   return {

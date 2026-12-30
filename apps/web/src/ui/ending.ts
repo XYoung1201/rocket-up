@@ -1,5 +1,6 @@
 /** 卫星再入解体、箭体坠毁时弹出总结，可直接复位。 */
 import type { Telemetry } from '@rocket-up/core';
+import { BODIES } from '@rocket-up/core';
 import { store } from '../net';
 import { h } from './dom';
 import { shipName } from './ship';
@@ -28,9 +29,9 @@ export class Ending {
     const sat = b.kind === 'satellite';
     const crash = sat && b.speed !== undefined;
     if (crash) {
-      const moon = !!store.tm?.lunar;
-      document.getElementById('endTitle')!.textContent = moon ? '着陆器撞击月面' : '返回舱着陆失败';
-      document.getElementById('endText')!.textContent = moon ? '触月速度或姿态超出着陆腿的承受范围，任务终止。' : '降落伞没有提供足够的减速，返回舱触地损毁。';
+      const moon = store.tm?.lunar;
+      document.getElementById('endTitle')!.textContent = moon ? `着陆器撞击${BODIES[moon.body].ground}` : '返回舱着陆失败';
+      document.getElementById('endText')!.textContent = moon ? '触地速度或姿态超出着陆腿的承受范围，任务终止。' : '降落伞没有提供足够的减速，返回舱触地损毁。';
     } else {
     document.getElementById('endTitle')!.textContent = sat ? shipName() + '再入解体' : '箭体坠毁';
     document.getElementById('endText')!.textContent = sat

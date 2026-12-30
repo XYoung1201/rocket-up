@@ -1,6 +1,6 @@
 /** 梦舟与揽月的画面调度：两舱分离、返回舱着陆场、近月参考系与月面。 */
 import * as T from 'three';
-import { isLand, jdFromUnixMs, moonBasis, qFromBasis, type CapsuleSnap, type LunarSnap, type SatSnap, type Telemetry, type Vec3, type VehicleGeometry } from '@rocket-up/core';
+import { BODIES, isLand, jdFromUnixMs, moonBasis, qFromBasis, type BodyInfo, type CapsuleSnap, type LunarSnap, type SatSnap, type Telemetry, type Vec3, type VehicleGeometry } from '@rocket-up/core';
 import { SatelliteModel, type Craft } from './satellite';
 import { CAPSULE_X, MengzhouModel, SERVICE_X } from './mengzhou';
 import { LANDER_X, LanyueModel, STAGE_X } from './lanyue';
@@ -40,7 +40,9 @@ export class ShipLayer {
   wash = 0;
   private sepT: number | null = null;
   private touched = false;
-  private moonMap: T.Texture | null = null;
+  /** 当前着陆目标，平时为月球 */
+  body: BodyInfo = BODIES.moon;
+  private maps: Partial<Record<BodyInfo['id'], T.Texture>> = {};
   private frameJd = NaN;
 
   constructor(private scene: T.Scene) {
@@ -48,8 +50,20 @@ export class ShipLayer {
   }
 
   setMoonMap(map: T.Texture) {
-    this.moonMap = map;
-    this.ground?.setMap(map);
+    this.maps.moon = map;
+    if (this.body.id === 'moon') this.ground?.setMap(map);
+  }
+
+  /** 当前天体的全球底图，行星贴图在首次用到时载入 */
+  get map() {
+    const { id } = this.body;
+    if (!this.maps[id] && id !== 'moon') {
+      const map = (this.maps[id] = new T.TextureLoader().load(`${import.meta.env.BASE_URL}textures/planet_${id}.webp`));
+      map.colorSpace = T.SRGBColorSpace;
+      map.wrapS = T.RepeatWrapping;
+      map.anisotropy = 4;
+    }
+    return this.maps[id] ?? null;
   }
 
   /** 复位或更换型号前，把挂在场景里的分离体归还给机体。 */
@@ -71,6 +85,7 @@ export class ShipLayer {
     this.capsule = blend(a.capsule, b.capsule, near.capsule, f);
     const L = blend(a.lunar, b.lunar, near.lunar, f);
     this.lunar = L;
+    this.body = BODIES[L?.body ?? 'moon'];
     let fresh = false;
     if (L && a.lunar && b.lunar && a.sat && b.sat) {
       const dt = b.t - a.t;
@@ -105,9 +120,9 @@ export class ShipLayer {
     return this.lunar ? { center: this.view.center, v: this.lunar.v } : null;
   }
 
-  /** 相机离月面的距离 km；不在近月空间时为无穷大 */
+  /** 相机离月面或行星表面的距离 km */
   moonHeight(camera: T.Vector3) {
-    return camera.distanceTo(this.view.center) - 1737.4;
+    return camera.distanceTo(this.view.center) - this.body.radius / 1000;
   }
 
   floor = (p: T.Vector3) => {
@@ -214,9 +229,13 @@ export class ShipLayer {
     }
     const high = this.moonHeight(camera.position);
     const near = show && high < 2600;
+    if (this.ground && this.ground.body !== this.body.id) {
+      this.ground.dispose();
+      this.ground = null;
+    }
     if (near && !this.ground) {
-      this.ground = new LunarGround();
-      this.ground.setMap(this.moonMap);
+      this.ground = new LunarGround(this.body.id);
+      this.ground.setMap(this.map);
       this.scene.add(this.ground.group);
     }
     this.wash = L && L.separated && L.throttle > 0 && L.legs > 0 ? Math.sqrt(L.throttle) * (1 - ease(L.alt, 5, 58)) : 0;

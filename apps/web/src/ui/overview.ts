@@ -184,7 +184,7 @@ export class Overview {
     document.querySelectorAll<HTMLElement>('#satControls [data-panel]').forEach((b) => (b.hidden = b.dataset.panel === 'ship' ? !kind : guided || (!!tm.lunar && b.dataset.panel !== 'attitude')));
     const row = $('archiveRow');
     row.hidden = !(tm.sat ? !core : tm.phase === 'PRELAUNCH' && this.flights() > 0);
-    text($('shipLabel'), kind === 'lanyue' ? '月面着陆与起飞' : '返回地球');
+    text($('shipLabel'), kind === 'lanyue' ? '着陆与起飞' : '返回地球');
     text($('sequenceTitle'), early ? '发射程序' : core ? '芯一级回收' : tm.sat ? (kind ? '飞船控制' : '卫星控制') : '飞行进程');
     const sig = steps.map((s) => s.label + String(s.time) + s.current + s.completed).join('|') + tm.phase;
     if (sig === this.rowSig) return;

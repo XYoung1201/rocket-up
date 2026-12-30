@@ -278,7 +278,7 @@ function missionPanel(): Panel {
   /** 跳过上升段，直接把卫星放到任意轨道，专注轨道与姿态练习。 */
   function injectEditor() {
     if (shipKind() === 'lanyue')
-      return h('details', { class: 'advanced', open: true }, h('summary', { text: '直接环月' }), note('跳过发射与三天奔月，从环月圆轨道开始，直接练习落月。'), moonStart());
+      return h('details', { class: 'advanced', open: true }, h('summary', { text: '直接环绕月球或行星' }), moonStart());
     const t = store.config!.target;
     const v = { hp: t.perigeeAlt, ha: t.apogeeAlt, inc: t.inc, raan: 0 };
     const box = h('div', { style: 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px' });

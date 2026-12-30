@@ -14,7 +14,7 @@ export const planetFragment = /* glsl */ `
 ${DIGITAL_GLSL}
 uniform sampler2D dayMap, nightMap, cloudMap, noiseMap;
 uniform vec3 sunDir, observer, up, east;
-uniform float observerC, altitude, gmst, time, logDepthBufFC;
+uniform float observerC, altitude, gmst, time, logDepthBufFC, sunSize;
 uniform bool digital;
 uniform sampler2D cloudBuffer;
 uniform vec2 screenTexel;
@@ -84,7 +84,7 @@ vec3 sky(vec3 d, float h, float mu, float sunHeight, float airHeight, float hori
   float glow=pow(sd,25.)*.11+pow(sd,510.)*.54+pow(sd,6500.)*2.8;
   vec3 sunlight=mix(vec3(1.,.372,.11),vec3(1.,.922,.79),smoothstep(-.12,.2,sunHeight)+
     (1.-smoothstep(-.12,.2,sunHeight))*smoothstep(3.,58.,h));
-  float disk=1.-smoothstep(.00435,.00494,length(d-sunDir));
+  float disk=1.-smoothstep(.00435,.00494,length(d-sunDir)/sunSize);
   skyCol+=sunlight*(glow*(.086+.91*fade)+disk*12.)*pow(1.-storm.w,3.);
   return skyCol;
 }

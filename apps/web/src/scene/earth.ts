@@ -122,6 +122,7 @@ export class EarthSystem {
       altitude: { value: 0 },
       gmst: { value: 0 },
       time: { value: 0 },
+      sunSize: { value: 1 },
       cloudBuffer: { value: this.cumulus.texture },
       screenTexel: { value: new T.Vector2(1, 1) },
     });
@@ -195,8 +196,20 @@ export class EarthSystem {
   }
 
   private sky = new T.Color(0xb4d6ff);
-  /** 月面附近没有天光，只留被照亮的月壤从下方反射的弱光。up 为空时恢复地球环境。 */
-  lunar(up: T.Vector3 | null, sun: T.Vector3) {
+  /** 远景球体换成当前着陆目标 */
+  setBody(body: { id: string; radius: number }, map: T.Texture | null) {
+    this.moon.scale.setScalar(body.radius / 1737400);
+    // 太阳视半径随日心距离变化，火星的太阳由天空层绘制。
+    this.earthUniforms.sunSize.value = body.id === 'mercury' ? 2.4 : body.id === 'mars' ? 0.66 : 1;
+    // 火星底图偏红，按近地面看到的赭色校正
+    this.moon.material.color.setRGB(...((body.id === 'mars' ? [1, 1.28, 1.35] : [1, 1, 1]) as [number, number, number]));
+    if (!map || this.moon.material.map === map) return;
+    this.moon.material.map = map;
+    this.moon.material.needsUpdate = true;
+  }
+
+  /** 月面附近没有天光，只留被照亮的月壤从下方反射的弱光；air 为火星大气的相对密度。up 为空时恢复地球环境。 */
+  lunar(up: T.Vector3 | null, sun: T.Vector3, air = 0) {
     const { fill, scene } = this;
     fill.color.copy(this.sky);
     if (!up) return;
@@ -206,6 +219,11 @@ export class EarthSystem {
     fill.position.copy(up);
     fill.intensity = 0.06 + 0.75 * day;
     scene.environmentIntensity = 0.05 + 0.1 * day;
+    if (air > 0) {
+      fill.color.lerp(this.grey.setRGB(0.72, 0.47, 0.3), air);
+      fill.groundColor.setRGB(0.6, 0.33, 0.19);
+      fill.intensity += 0.55 * day * air;
+    }
     scene.environmentRotation.setFromQuaternion(new T.Quaternion().setFromUnitVectors(polar, up));
   }
 
@@ -244,6 +262,8 @@ export class EarthSystem {
     const u = this.earthUniforms;
     const observer: T.Vector3 = u.observer.value;
     observer.copy(camera.position).sub(center);
+    // 行星附近地球只是一个光点，限制距离以保持单精度求交稳定。
+    if (observer.lengthSq() > 1e14) observer.setLength(1e7);
     observer.y /= flat;
     u.observerC.value = observer.lengthSq() - R * R;
     this.up.copy(observer);

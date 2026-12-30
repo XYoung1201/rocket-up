@@ -22,3 +22,4 @@ export * from './env/land';
 export * from './sim/archive';
 export * from './sim/session';
 export * from './orbit/transfer';
+export * from './env/bodies';

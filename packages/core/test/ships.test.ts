@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LAUNCH_SITES, LAUNCHER_PRESETS, MissionSim, SATELLITE_PRESETS, TARGET_PRESETS, defaultMissionConfig, isLand, lunarWindows, norm, qRotate, dot, unit } from '../src';
+import { BODIES, sanitizeOrbitState, LAUNCH_SITES, LAUNCHER_PRESETS, MissionSim, SATELLITE_PRESETS, TARGET_PRESETS, defaultMissionConfig, isLand, lunarWindows, norm, qRotate, dot, unit } from '../src';
 
 const LOG = !!process.env.SHIP_LOG;
 const dump = (sim: MissionSim) => LOG && console.log(sim.events.slice(-30).map((e) => `${e.t.toFixed(0)} ${e.text}`).join('\n'));
@@ -94,4 +94,43 @@ describe('揽月登月', () => {
     expect(l.stageProp).toBeGreaterThan(2000);
     expect(norm(l.r)).toBeLessThan(2.1e6);
   });
+});
+
+describe('行星着陆', () => {
+  for (const [body, tilt] of [['mars', 52.89], ['mercury', 61.42]] as const)
+    it(`${BODIES[body].name}：环绕轨道 → 软着陆，落点随自转固定`, { timeout: 60000 }, () => {
+      const cfg = defaultMissionConfig();
+      cfg.satellite = structuredClone(SATELLITE_PRESETS[3]);
+      const sim = new MissionSim(cfg);
+      sim.command({ cmd: 'moon-orbit', alt: BODIES[body].orbits[0], body });
+      sim.advance(60);
+      let l = sim.telemetry().lunar!;
+      expect(l.body).toBe(body);
+      expect(l.ha - l.hp).toBeLessThan(8000);
+      expect(Math.asin(BODIES[body].axes(sim.jd).z[2]) * 57.29578).toBeCloseTo(tilt, 1);
+      const saved = sim.saveOrbit();
+      expect(typeof saved).toBe('object');
+      expect(sanitizeOrbitState(JSON.parse(JSON.stringify(saved)))!.lunar!.body).toBe(body);
+      sim.command({ cmd: 'lander', action: 'land' });
+      while (sim.lunar!.phase !== 'LANDED' && sim.phase !== 'FAILED' && sim.t < 30000) sim.advance(5);
+      dump(sim);
+      l = sim.telemetry().lunar!;
+      if (LOG) console.log(l);
+      expect(l.phase).toBe('LANDED');
+      expect(l.touchdown).toBeLessThan(2.5);
+      expect(l.prop).toBeGreaterThan(300);
+      expect(l.sunEl).toBeGreaterThan(5);
+      const site = [l.lat, l.lon];
+      sim.advance(3000);
+      const land = sim.saveOrbit();
+      expect(sanitizeOrbitState(JSON.parse(JSON.stringify(land)))!.lunar!.fixed).not.toBeNull();
+      l = sim.telemetry().lunar!;
+      expect(l.lat).toBeCloseTo(site[0], 3);
+      expect(l.lon).toBeCloseTo(site[1], 3);
+      // 推进剂不够返回轨道时保持着陆，并说明原因
+      sim.command({ cmd: 'lander', action: 'liftoff' });
+      sim.advance(1);
+      expect(sim.lunar!.phase).toBe('LANDED');
+      expect(sim.events.some((e) => e.text.includes('无法起飞'))).toBe(true);
+    });
 });

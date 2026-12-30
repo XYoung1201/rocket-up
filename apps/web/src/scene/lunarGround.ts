@@ -3,13 +3,13 @@
  * 按六个尺度叠加，从六十公里的盆地到几米的小坑；坐标取自月固经纬度，低轨、落月和站在月面看到的是同一片地形。
  */
 import * as T from 'three';
-import type { Vec3 } from '@rocket-up/core';
+import { BODIES, type LandingBody, type Vec3 } from '@rocket-up/core';
+import { MARS_AIR, MARS_HAZE, MarsSky } from './marsSky';
 import { noiseMap } from './noise';
 import { KM, rand } from './util';
 import { TAU } from './hardware';
 import { ease } from './kinematics';
 
-const R = 1737400;
 const SIZE = 1024;
 /** 各层的平铺尺寸 m、方向与高度系数 */
 const LAYERS = [
@@ -20,6 +20,23 @@ const LAYERS = [
   { size: 31, turn: 5.3, gain: 0.7 },
   { size: 4.3, turn: 0.9, gain: 0.55 },
 ];
+/** 各天体的地表差异：层高度系数、反照率范围、色调与岩块颜色 */
+interface Look {
+  gain: number[];
+  albedo: [number, number];
+  tint: [number, number, number];
+  /** 色调取代底图颜色的比例 */
+  tinted: number;
+  rock: number;
+  dust: [number, number, number];
+  /** 风成沙纹与远景尘霾 */
+  windy: boolean;
+}
+const LOOKS: Record<LandingBody, Look> = {
+  moon: { gain: LAYERS.map((l) => l.gain), albedo: [0.055, 0.2], tint: [1, 0.972, 0.925], tinted: 0.6, rock: 0x77736d, dust: [0.56, 0.535, 0.5], windy: false },
+  mercury: { gain: [0.36, 0.5, 0.56, 0.62, 0.66, 0.5], albedo: [0.05, 0.17], tint: [1.03, 0.97, 0.88], tinted: 0.6, rock: 0x6c645b, dust: [0.52, 0.48, 0.43], windy: false },
+  mars: { gain: [0.34, 0.26, 0.2, 0.2, 0.2, 0.24], albedo: [0.075, 0.2], tint: [1.62, 0.86, 0.52], tinted: 0.62, rock: 0x6b4433, dust: [0.66, 0.42, 0.27], windy: true },
+};
 const RINGS = 230;
 const SECTORS = 224;
 
@@ -171,7 +188,7 @@ void main(){
 }`;
 
 export interface LunarView {
-  /** 月心（场景系 km）与月固系到场景的旋转 */
+  /** 天体中心（场景系 km）与天体固连系到场景的旋转 */
   center: T.Vector3;
   turn: T.Quaternion;
 }
@@ -196,6 +213,7 @@ export class LunarGround {
     toSun: { value: new T.Vector3(0, 1, 0) },
     moonMap: { value: null as T.Texture | null },
     scour: { value: 0 },
+    eye: { value: 1 },
   };
   private stretch = 1;
   private home: { lat: number; lon: number } | null = null;
@@ -206,7 +224,17 @@ export class LunarGround {
   private inv = new T.Quaternion();
   private v = new T.Vector3();
 
-  constructor() {
+  readonly sky: MarsSky | null;
+  private readonly R: number;
+  private readonly km: number;
+  private readonly look: Look;
+
+  constructor(readonly body: LandingBody = 'moon') {
+    const R = (this.R = BODIES[body].radius);
+    this.km = R / 1000;
+    const look = (this.look = LOOKS[body]);
+    const rgb = (c: number[]) => `vec3(${c.map((x) => x.toFixed(3)).join(',')})`;
+    this.sky = look.windy ? new MarsSky(R) : null;
     const { texture } = craterMap();
     this.uniforms.craters.value = texture;
     const pos = new Float32Array((RINGS + 1) * (SECTORS + 1) * 3);
@@ -230,6 +258,8 @@ export class LunarGround {
     g.setAttribute('normal', new T.BufferAttribute(new Float32Array(pos.length).fill(0), 3));
     g.setIndex(idx);
     const mat = new T.MeshLambertMaterial({ color: 0xffffff, side: T.DoubleSide, fog: false });
+    // 各天体的着色器不同，缓存键须区分
+    mat.customProgramCacheKey = () => 'ground-' + body;
     mat.onBeforeCompile = (s) => {
       Object.assign(s.uniforms, this.uniforms);
       s.vertexShader = s.vertexShader
@@ -305,7 +335,7 @@ export class LunarGround {
           vec3 tone=texture2D(moonMap,mapUv).rgb;
           float lum=dot(tone,vec3(.33));
           // 全球底图自带阴影，贴近时只取其平均明暗。
-          float albedo=mix(.055,.2,smoothstep(.02,.52,lum));
+          float albedo=mix(${look.albedo[0].toFixed(3)},${look.albedo[1].toFixed(3)},smoothstep(${look.windy ? '.12,.62' : '.02,.52'},lum));
           float g1=texture2D(grainMap,ground*.0021).r,g2=texture2D(grainMap,ground*.037).g,g3=texture2D(grainMap,ground*.61).b,g4=texture2D(grainMap,ground*5.3).a;
           float closeUp=1.-smoothstep(20.,160.,length(vViewPosition)*1000.);
           albedo*=.82+.36*g1+.14*(g2-.5)+closeUp*(.3*(g3-.5)+.24*(g4-.5));
@@ -314,6 +344,18 @@ export class LunarGround {
           albedo*=1.+.28*blast;
           slope*=1.-.55*blast;
           slope+=closeUp*.34*(vec2(texture2D(grainMap,ground*.61+.13).b,texture2D(grainMap,ground*.61+.57).b)-.5);
+          ${
+            look.windy
+              ? /* glsl */ `
+          // 风成沙纹：两组波长，走向随地形缓慢弯曲，只在平缓处成片出现。
+          float bend=g1*9.+g2*1.4;
+          float field=smoothstep(.42,.62,texture2D(grainMap,ground*.0009+.31).g)*(1.-smoothstep(.2,.5,length(slope)));
+          float far1=1.-smoothstep(.12,.4,length(fwidth(ground))*.36),far2=1.-smoothstep(.12,.4,length(fwidth(ground))*.043);
+          float w1=ground.x*2.3+ground.y*.7+bend,w2=ground.x*.27+ground.y*.09+bend*.8;
+          slope+=field*(vec2(.96,.29)*cos(w1)*.13*far1+vec2(.95,.31)*cos(w2)*.17*far2)*(1.-blast);
+          albedo*=1.+field*(.07*sin(w1)*far1+.1*sin(w2)*far2);`
+              : ''
+          }
           bumpy=normalize(U-E*slope.x+S*slope.y);
           // 月壤近似 Lommel–Seeliger 反射：没有临边昏暗，背光回视方向更亮。
           vec3 V=normalize(vViewPosition);
@@ -322,10 +364,24 @@ export class LunarGround {
           float phase=dot(V,normalize(normalMatrix*toSun));
           sunlit=shadeK*smoothstep(-.012,.02,sunL.y);
           float ls=3.1/(mu+mu0+.09)*(.62+.62*pow(max(0.,phase*.5+.5),3.));
-          diffuseColor.rgb=mix(tone/max(.05,lum),vec3(1.,.972,.925),.6)*albedo*ls*sunlit;`,
+          diffuseColor.rgb=mix(tone/max(.05,lum),${rgb(look.tint)},${look.tinted.toFixed(2)})*albedo*ls*sunlit;`,
         )
         .replace('#include <normal_fragment_begin>', 'vec3 normal=normalize(normalMatrix*bumpy);vec3 nonPerturbedNormal=normal;float faceDirection=1.;')
         .replace('#include <normal_fragment_maps>', '');
+      if (look.windy)
+        s.fragmentShader = s.fragmentShader
+          .replace('void main() {', `uniform float eye;\n${MARS_HAZE}\nvoid main() {`)
+          .replace(
+            '#include <opaque_fragment>',
+            /* glsl */ `#include <opaque_fragment>
+          {
+            // 沿视线对指数分布的尘霾积分，近处清晰，地平线融入天空。
+            float reach=length(vViewPosition),x=max(eye,.02)/${MARS_AIR.scale.toFixed(1)};
+            float veil=1.-exp(-reach*${MARS_AIR.veil.toFixed(4)}*(1.-exp(-x))/x);
+            float facing=dot(normalize(-vViewPosition),normalize(normalMatrix*toSun));
+            gl_FragColor.rgb=mix(gl_FragColor.rgb,marsHaze(facing,dot(normalize(upLocal),toSun)),veil);
+          }`,
+          );
     };
     this.mesh = new T.Mesh(g, mat);
     this.mesh.frustumCulled = false;
@@ -341,7 +397,7 @@ export class LunarGround {
       sp.setXYZ(i, x * k, y * k, z * k);
     }
     stone.computeVertexNormals();
-    this.rocks = new T.InstancedMesh(stone, new T.MeshStandardMaterial({ color: 0x77736d, roughness: 0.97, metalness: 0, fog: false, envMapIntensity: 0.12 }), 420);
+    this.rocks = new T.InstancedMesh(stone, new T.MeshStandardMaterial({ color: look.rock, roughness: 0.97, metalness: 0, fog: false, envMapIntensity: 0.12 }), 420);
     this.rocks.castShadow = this.rocks.receiveShadow = true;
     this.rocks.frustumCulled = false;
     const pts: number[] = [],
@@ -363,7 +419,7 @@ export class LunarGround {
       new T.ShaderMaterial({
         uniforms: { noiseMap: { value: noiseMap }, time: { value: 0 }, power: { value: 0 }, sunny: { value: 1 }, slope: { value: 1 } },
         vertexShader: dustVertex,
-        fragmentShader: dustFragment,
+        fragmentShader: dustFragment.replace('vec3(.56,.535,.5)', rgb(look.dust)),
         transparent: true,
         depthWrite: false,
         side: T.DoubleSide,
@@ -375,7 +431,19 @@ export class LunarGround {
     this.site.scale.setScalar(KM);
     this.site.add(this.rocks, this.dust);
     this.group.add(this.mesh, this.site);
+    if (this.sky) this.group.add(this.sky.mesh);
     this.group.visible = false;
+  }
+
+  dispose() {
+    this.group.removeFromParent();
+    this.group.traverse((o) => {
+      if (o instanceof T.Mesh) {
+        o.geometry.dispose();
+        (o.material as T.Material).dispose();
+      }
+    });
+    this.rocks.dispose();
   }
 
   setMap(map: T.Texture | null) {
@@ -399,8 +467,8 @@ export class LunarGround {
 
   /** 某点（弧度）的月面起伏 m，与着色器使用同一张高度图 */
   heightAt(lat: number, lon: number) {
-    const x = wrap(lon - this.lon0) * this.stretch * R,
-      y = (lat - this.lat0) * R;
+    const x = wrap(lon - this.lon0) * this.stretch * this.R,
+      y = (lat - this.lat0) * this.R;
     const { heights } = craterMap();
     let z = 0;
     for (let i = 0; i < 5; i++) {
@@ -413,7 +481,7 @@ export class LunarGround {
         fu = u - i0,
         fv = v - j0;
       const at = (a: number, b: number) => heights[(((b % SIZE) + SIZE) % SIZE) * SIZE + (((a % SIZE) + SIZE) % SIZE)];
-      z += ((1 - fv) * ((1 - fu) * at(i0, j0) + fu * at(i0 + 1, j0)) + fv * ((1 - fu) * at(i0, j0 + 1) + fu * at(i0 + 1, j0 + 1))) * LAYERS[i].gain * LAYERS[i].size;
+      z += ((1 - fv) * ((1 - fu) * at(i0, j0) + fu * at(i0 + 1, j0)) + fv * ((1 - fu) * at(i0, j0 + 1) + fu * at(i0 + 1, j0 + 1))) * this.look.gain[i] * LAYERS[i].size;
     }
     if (!this.home) return z;
     const s = this.uniforms.site.value;
@@ -425,27 +493,27 @@ export class LunarGround {
   clamp(camera: T.Vector3, view: LunarView, clearance = 0.9) {
     const v = this.v.copy(camera).sub(view.center).applyQuaternion(this.inv.copy(view.turn).invert());
     const r = v.length();
-    if (r > 1737.4 + 12) return;
+    if (r > this.km + 12) return;
     const lat = Math.asin(v.z / r),
       lon = Math.atan2(v.y, v.x);
     this.centre(lat, lon);
-    const low = 1737.4 + (this.heightAt(lat, lon) + clearance) * KM;
+    const low = this.km + (this.heightAt(lat, lon) + clearance) * KM;
     if (r < low) camera.addScaledVector(camera.clone().sub(view.center).normalize(), low - r);
   }
 
   private centre(lat: number, lon: number) {
     this.lat0 = lat;
     this.lon0 = lon;
-    const x = lon * this.stretch * R,
-      y = lat * R;
+    const x = lon * this.stretch * this.R,
+      y = lat * this.R;
     LAYERS.forEach((l, i) => {
       const c = Math.cos(l.turn),
         s = Math.sin(l.turn);
       const u = (c * x - s * y) / l.size,
         w = (s * x + c * y) / l.size;
-      this.uniforms.layer.value[i].set(u - Math.floor(u), w - Math.floor(w), 1 / l.size, l.gain);
+      this.uniforms.layer.value[i].set(u - Math.floor(u), w - Math.floor(w), 1 / l.size, this.look.gain[i]);
     });
-    if (this.home) this.uniforms.site.value.set(wrap((this.home.lon - lon)) * this.stretch * R, (this.home.lat - lat) * R);
+    if (this.home) this.uniforms.site.value.set(wrap((this.home.lon - lon)) * this.stretch * this.R, (this.home.lat - lat) * this.R);
   }
 
   /** wash 为尾焰吹尘强度 0..1 */
@@ -462,15 +530,17 @@ export class LunarGround {
       const E = new T.Vector3(-Math.sin(lo), Math.cos(lo), 0);
       const S = new T.Vector3().crossVectors(E, U);
       o.quaternion.setFromRotationMatrix(new T.Matrix4().makeBasis(E, U, S)).premultiply(view.turn);
-      o.position.copy(U).multiplyScalar(R * KM).applyQuaternion(view.turn).add(view.center);
+      o.position.copy(U).multiplyScalar(this.R * KM).applyQuaternion(view.turn).add(view.center);
     };
     place(this.mesh, lat, lon);
     this.up.set(0, 1, 0).applyQuaternion(this.mesh.quaternion);
     const u = this.uniforms;
     u.origin.value.set(Math.sin(lat), Math.cos(lat), lon, this.stretch);
-    const h = Math.max(3, (r - 1737.4) * 1000);
+    const h = Math.max(3, (r - this.km) * 1000);
+    u.eye.value = h / 1000;
+    this.sky?.update(this.up, sun, r - this.km);
     // 覆盖到月平线之外，并为远处高地留出余量。
-    u.outer.value = Math.min(1.5, Math.acos(R / (R + h)) + 0.035) * R;
+    u.outer.value = Math.min(1.5, Math.acos(this.R / (this.R + h)) + 0.035) * this.R;
     u.toSun.value.copy(sun).applyQuaternion(this.inv.copy(this.mesh.quaternion).invert()).normalize();
     this.power += (wash - this.power) * (1 - Math.exp(-dt * (wash > this.power ? 5 : 1.6)));
     if (wash > 0.35) u.scour.value = Math.min(1, u.scour.value + dt * 0.14);
@@ -489,7 +559,7 @@ export class LunarGround {
   /** 着陆点四周散落的岩块，压在同一份高度上 */
   private layRocks() {
     const { lat, lon } = this.home!;
-    const key = `${(lat * R).toFixed(0)},${(lon * R).toFixed(0)},${this.uniforms.level.value.toFixed(1)}`;
+    const key = `${(lat * this.R).toFixed(0)},${(lon * this.R).toFixed(0)},${this.uniforms.level.value.toFixed(1)}`;
     if (key === this.rocksAt) return;
     this.rocksAt = key;
     const rnd = rand(4021);
@@ -504,7 +574,7 @@ export class LunarGround {
       const size = 0.05 + 0.5 * rnd() ** 5 + (d > 30 ? 1.1 * rnd() ** 14 : 0);
       const x = Math.cos(a) * d,
         z = Math.sin(a) * d;
-      const y = this.heightAt(lat - z / R, lon + x / R / this.stretch);
+      const y = this.heightAt(lat - z / this.R, lon + x / this.R / this.stretch);
       p.set(x, y + size * 0.18, z);
       s.set(size * (0.8 + 0.6 * rnd()), size * (0.5 + 0.4 * rnd()), size * (0.8 + 0.6 * rnd()));
       this.rocks.setMatrixAt(i, m.compose(p, q.setFromEuler(e.set(rnd() * 0.6, rnd() * TAU, rnd() * 0.6)), s));

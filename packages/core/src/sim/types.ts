@@ -1,4 +1,5 @@
 import type { Quat, Vec3 } from '../math';
+import type { LandingBody } from '../env/bodies';
 import type { LauncherConfig, LiveryId, RecoveryMode } from '../vehicle/launcher';
 import type { SatelliteConfig, SpacecraftKind } from '../vehicle/spacecraft';
 import type { AdcsSettings, AttMode, ControlLaw } from '../attitude/adcs';
@@ -88,7 +89,7 @@ export type Command =
   /** 伴星：最多 6 颗，按轨道根数（km、°）在当前时刻放入轨道；空列表清除。 */
   | { cmd: 'companions'; list: CompanionSpec[] }
   /** 跳过发射，直接把卫星注入指定轨道（km、°）。 */
-  | { cmd: 'moon-orbit'; alt: number }
+  | { cmd: 'moon-orbit'; alt: number; body?: LandingBody }
   /** 梦舟：return 规划离轨返回，其余为返回舱的手动动作 */
   | { cmd: 'capsule'; action: 'return' | 'separate' | 'drogue' | 'main' | 'shield' | 'auto'; site?: string }
   /** 揽月：落月、月面起飞、中止 */
@@ -145,6 +146,7 @@ export type LunarPhase = 'APPROACH' | 'ORBIT' | 'DEORBIT' | 'COAST' | 'BRAKING' 
 
 /** 揽月近月飞行遥测，r / v 为月心惯性系 */
 export interface LunarSnap {
+  body: LandingBody;
   phase: LunarPhase;
   r: Vec3;
   v: Vec3;

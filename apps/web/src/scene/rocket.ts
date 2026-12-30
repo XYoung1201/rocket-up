@@ -6,6 +6,8 @@ import { engineLayout } from './kinematics';
 import { Exhaust } from './exhaust';
 import { liveryOf, paint } from './livery';
 import { releaseGas } from './release';
+import { burnoutSmoke, sepJets, type BurnoutSmoke, type Nozzle, type SepJets } from './motors';
+import { bodyQuat } from './util';
 import { RecoveryRig } from './recoveryHardware';
 
 type Stage = VehicleGeometry['stages'][number];
@@ -92,6 +94,23 @@ function tankDetail(hw: Hardware, m: Finishes, radius: number, bottom: number, l
   }
 }
 
+/** 分离小火箭：半埋在舱壁上的短筒，喷口斜向外。up 为 1 时向前喷（反推），−1 时向后喷（沉底正推）。 */
+function sepMotors(hw: Hardware, m: Finishes, r: number, y: number, up: 1 | -1, angles: number[]): Nozzle[] {
+  const size = T.MathUtils.clamp(r * 0.08, 0.09, 0.15);
+  const cant = up > 0 ? 0.36 : 0.22;
+  return angles.map((a) => {
+    const dir: XYZ = [Math.sin(a) * Math.sin(cant), up * Math.cos(cant), Math.cos(a) * Math.sin(cant)];
+    const turn = new T.Quaternion().setFromUnitVectors(new T.Vector3(0, up, 0), new T.Vector3(...dir));
+    const foot = radial(a, r + size * 0.35, y);
+    const on = (k: number): XYZ => [foot[0] + dir[0] * k, foot[1] + dir[1] * k, foot[2] + dir[2] * k];
+    hw.cyl(m.white, on(-size * 2.6), size, size * 5.2, 18).quaternion.copy(turn);
+    hw.cyl(m.steel, on(-size * 0.5), size * 1.09, size * 0.4, 18).quaternion.copy(turn);
+    hw.cyl(m.bell, on(size * 0.4), up > 0 ? size * 0.5 : size * 0.86, size * 0.9, 18, up > 0 ? size * 0.86 : size * 0.5, true).quaternion.copy(turn);
+    hw.box(m.alloy, radial(a, r + 0.01, y - up * size * 4), [size * 2.5, size * 0.5, size * 1.6], a);
+    return { at: on(size * 0.8), dir, length: T.MathUtils.clamp(r * 2, 2, 4) };
+  });
+}
+
 function stabilizers(hw: Hardware, m: Finishes, r: number, b: number) {
   const profile = new T.Shape();
   profile.moveTo(0, 0);
@@ -107,6 +126,8 @@ function stabilizers(hw: Hardware, m: Finishes, r: number, b: number) {
     hw.box(m.steel, radial(a, r, b + r), [0.15, 2.09 * r, 0.095], a);
   }
 }
+
+const UP = new T.Vector3(0, 1, 0);
 
 export class RocketModel {
   root = new T.Group();
@@ -126,6 +147,12 @@ export class RocketModel {
   rig: RecoveryRig | null = null;
   private materials = finishes();
   private centers = new Map<T.Group, T.Vector3>();
+  /** 液体发动机可绕喷注器摆动，同一级的喷管合并为实例网格 */
+  private swivels: { stage: number; y: number; frame: number; still: boolean; at: [number, number][]; bells: T.InstancedMesh[]; jets: Exhaust[] }[] = [];
+  private retro: Nozzle[][] = [];
+  private ullage: SepJets[] = [];
+  private staged = { stage: 0, t: -Infinity };
+  private steer = { q: new T.Quaternion(), t: NaN, rate: new T.Vector3(), out: new T.Vector3() };
 
   constructor() {
     this.inner.rotation.z = -Math.PI / 2;
@@ -139,6 +166,11 @@ export class RocketModel {
     this.boosters = [];
     this.fairing = [];
     this.plumes = [];
+    this.swivels = [];
+    this.retro = [];
+    this.ullage = [];
+    this.staged = { stage: 0, t: -Infinity };
+    this.steer.t = NaN;
     this.rig = null;
     this.stageBase = [];
     this.stageTop = [];
@@ -163,6 +195,10 @@ export class RocketModel {
       const moving = new T.Group();
       if (!i && !g.boosters && !g.recovery) stabilizers(hw, m, r, h * 0.7);
       const jets = this.engines(hw, s, i, r, h, 0);
+      if (i) {
+        const ullage = (this.ullage[i] = sepJets(sepMotors(hw, m, r, h + 0.3, -1, [0.45, 0.95, 3.6, 4.1])));
+        jets.push(ullage.mesh);
+      }
 
       // 级间外壳属于下一级，变径段在上一级喷管外收口。
       const next = g.stages[i + 1];
@@ -184,6 +220,8 @@ export class RocketModel {
           for (const j of [-1, 0, 1])
             hw.box(m.steel, radial(a, (r + r2) / 2 + 0.052, L + h2 * (0.5 + 0.046 * j)), [r * 0.28, 0.037, 0.032], a);
         }
+        // 可回收芯一级用冷气姿控脱离，其余各级由反推小火箭拉开距离。
+        if (i || !g.recovery) this.retro[i] = sepMotors(hw, m, Math.max(r, r2), top - 0.3, 1, [0.78, 2.36, 3.93, 5.5]);
         if (!i && g.recovery) this.rig = new RecoveryRig(moving, hw, r, r2, L, h2);
       }
       hw.cyl(m.carbon, [0, L - 0.057, 0], r - 0.018, 0.11, 64);
@@ -233,14 +271,30 @@ export class RocketModel {
       const a = (j * TAU) / 24;
       hw.rod(m.steel, radial(a, sk, h * 0.71), radial(a, upper, h * 0.981), r * 0.015, 6);
     }
-    return centers.map(([x, z], j) => {
-      engine(hw, m, x, z, exit, h, s.solid);
+    const jets: Exhaust[] = [];
+    const parts: T.Object3D[] = [];
+    if (s.solid) for (const [x, z] of centers) engine(hw, m, x, z, exit, h, true);
+    else {
+      const one = new Hardware();
+      engine(one, m, 0, 0, exit, h, false);
+      const bells = (one.build('发动机').children as T.Mesh[]).map((part) => {
+        const all = new T.InstancedMesh(part.geometry, part.material, centers.length);
+        centers.forEach(([x, z], j) => all.setMatrixAt(j, new T.Matrix4().makeTranslation(x, 0, z)));
+        all.castShadow = all.receiveShadow = true;
+        return all;
+      });
+      parts.push(...bells);
+      this.swivels.push({ stage, y: h * 0.93, frame: seed && this.geom.boosters ? (TAU * (seed - 1)) / this.geom.boosters.count - Math.PI / 4 : 0, still: false, at: centers, bells, jets });
+    }
+    centers.forEach(([x, z], j) => {
       const len = Math.min(stage > 0 ? 17 : 64, exit * (s.solid ? 94 : stage > 0 ? 28 : 64));
       const jet = new Exhaust(exit * 0.965, len, s.flame, s.flameCore, s.fuel, seed * 0.315 + j * 0.727);
       jet.mesh.position.set(x, 0.019, z);
       this.plumes.push({ stage, jet });
-      return jet.mesh;
+      jets.push(jet);
+      parts.push(jet.mesh);
     });
+    return parts;
   }
 
   private buildBoosters(b: NonNullable<VehicleGeometry['boosters']>) {
@@ -343,7 +397,65 @@ export class RocketModel {
     }
   }
 
+  /**
+   * 喷管摆角：由姿态变化推算控制方向，叠加迎角引起的配平量，上限 5°。
+   * 仿真按姿态程序直接给出箭体指向，这里的摆动只用于画面。
+   */
+  private gimbal(st: RocketSnap, t: number) {
+    const s = this.steer;
+    const q = bodyQuat(st.q);
+    const dt = t - s.t;
+    if (!(dt > 0 && dt < 0.5)) {
+      if (dt !== 0) {
+        s.rate.set(0, 0, 0);
+        s.out.set(0, 0, 0);
+      }
+    } else {
+      const d = s.q.clone().invert().multiply(q);
+      const rate = new T.Vector3(d.x, d.y, d.z).multiplyScalar((Math.sign(d.w) * 2 * T.MathUtils.RAD2DEG) / dt);
+      const slow = 1 - Math.exp(-dt * 2.5);
+      const turn = rate.clone().sub(s.rate);
+      s.rate.addScaledVector(turn, slow);
+      const aim = s.rate.clone().multiplyScalar(1.3).addScaledVector(turn, 2.2);
+      s.out.lerp(aim.clampLength(0, 5), 1 - Math.exp(-dt * 6));
+    }
+    s.q.copy(q);
+    s.t = t;
+    return s.out;
+  }
+
+  /** 按摆角重摆喷管与焰流 */
+  private swing(st: RocketSnap, t: number) {
+    const out = this.gimbal(st, t);
+    const pose = new T.Matrix4(),
+      turn = new T.Quaternion(),
+      one = new T.Vector3(1, 1, 1);
+    for (const w of this.swivels) {
+      const on = w.stage < 0 ? st.boostersBurning : w.stage === st.stage && st.engineOn;
+      // 建模系 −X 对应本体 +Y。喷管绕控制轴反向摆动，侧向推力才能产生所需力矩。
+      const axis = new T.Vector3(0, 0, 0);
+      if (on) axis.set(out.y, 0, -out.z).multiplyScalar(T.MathUtils.DEG2RAD).applyAxisAngle(UP, -w.frame);
+      const angle = axis.length();
+      const still = angle < 1e-5;
+      if (still && w.still) continue;
+      w.still = still;
+      turn.identity();
+      if (!still) turn.setFromAxisAngle(axis.divideScalar(angle), angle);
+      const hang = new T.Vector3(0, -w.y, 0).applyQuaternion(turn);
+      w.at.forEach(([x, z], j) => {
+        pose.compose(hang.clone().add(new T.Vector3(x, w.y, z)), turn, one);
+        for (const b of w.bells) b.setMatrixAt(j, pose);
+        w.jets[j].mesh.position.set(0, 0.019, 0).applyMatrix4(pose);
+        w.jets[j].mesh.quaternion.copy(turn);
+      });
+      for (const b of w.bells) b.instanceMatrix.needsUpdate = true;
+    }
+  }
+
   update(st: RocketSnap, t: number) {
+    this.swing(st, t);
+    if (st.stage !== this.staged.stage) this.staged = { stage: st.stage, t: st.stage > this.staged.stage && st.payload ? t : -Infinity };
+    this.ullage.forEach((jet, i) => jet.update(i === st.stage ? t - this.staged.t : -1));
     this.stages.forEach((g, i) => (g.visible = i >= st.stage));
     this.boosters.forEach((g) => (g.visible = st.boosters));
     this.fairing.forEach((g) => (g.visible = st.fairing));
@@ -381,11 +493,17 @@ export class RocketModel {
       ? releaseGas(this.geom, kind, index, kind === 'stage' ? this.stageTop[index] - this.stageBase[index] : 0)
       : null;
     if (gas) copy.add(gas);
+    // 分离后仍留在残骸上的效果：级间反推焰流、固体助推器余烟
+    let retro: SepJets | null = null,
+      smoke: BurnoutSmoke | null = null;
+    if (recent && kind === 'stage' && this.retro[index]) copy.add((retro = sepJets(this.retro[index])).mesh);
+    const b = this.geom.boosters;
+    if (recent && kind === 'booster' && b?.solid) copy.add((smoke = burnoutSmoke(engineLayout(b.engines, b.diameter / 2, false, true).exit)).mesh);
     const inner = new T.Group();
     inner.rotation.z = -Math.PI / 2;
     inner.add(copy);
     out.add(inner);
-    return { obj: out, gas };
+    return { obj: out, gas, retro, smoke };
   }
 }
 

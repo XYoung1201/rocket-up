@@ -1,21 +1,20 @@
 /**
- * 登月飞行：近月制动、环月、降轨、动力下降、软着陆、月面起飞与再次入轨。
- * 平动在月心惯性系中积分（月球中心引力 + 地球潮汐项），月面速度计入月球自转。
+ * 登月与行星着陆飞行：近月制动、环月、降轨、动力下降、软着陆、月面起飞与再次入轨。
+ * 平动在天体中心惯性系中积分（中心引力 + 地球或太阳潮汐项 + 火星稀薄大气阻力），地表速度计入天体自转。
  * 制导律：近月制动用速度增益制导；主减速与上升用线性加速度剖面的显式制导；末段按高度剖面控制下降率。
  */
-import { G0, MU_EARTH, MU_MOON, R_MOON } from '../constants';
+import { G0 } from '../constants';
 import { DEG, type Quat, type Vec3, add, addScaled, angleBetween, clamp, cross, dot, norm, qConj, qFromBasis, qIntegrate, qMul, qRotate, scale, sub, unit } from '../math';
-import { moonPosition, sunPosition } from '../env/ephemeris';
+import { BODIES, type BodyAxes, type BodyInfo } from '../env/bodies';
 import { slew, type CapsuleEvent } from './capsule';
 import type { LunarSave } from './archive';
 import type { LunarPhase, LunarSnap } from './types';
 
-export const MOON_SPIN = 2.6616995e-6; // rad/s
-const PDI_ALT = 15e3;
-const GATE_ALT = 1500;
 /** 月面起飞的入轨点高度与目标远月点高度 */
 const ASCENT_ALT = 28e3;
 const ASCENT_APO = 100e3;
+/** 着陆器迎风面积与阻力系数之积 m² */
+const DRAG_AREA = 28;
 /** 登月舱质心到足垫的高度 m */
 export const LANDER_FOOT = 3.1;
 
@@ -30,17 +29,8 @@ export interface LunarVehicle {
   isp: number;
 }
 
-/** 月固坐标系：X 指向地球，Z 为自转轴 */
-export function moonBasis(jd: number): { x: Vec3; y: Vec3; z: Vec3 } {
-  const m = moonPosition(jd);
-  const x = scale(unit(m), -1);
-  const h = 0.02;
-  const n = unit(cross(moonPosition(jd - h), moonPosition(jd + h)));
-  const y = unit(cross(n, x));
-  return { x, y, z: cross(x, y) };
-}
-export const toMoonFixed = (r: Vec3, b: ReturnType<typeof moonBasis>): Vec3 => [dot(r, b.x), dot(r, b.y), dot(r, b.z)];
-export const fromMoonFixed = (r: Vec3, b: ReturnType<typeof moonBasis>): Vec3 => add(add(scale(b.x, r[0]), scale(b.y, r[1])), scale(b.z, r[2]));
+export const toMoonFixed = (r: Vec3, b: BodyAxes): Vec3 => [dot(r, b.x), dot(r, b.y), dot(r, b.z)];
+export const fromMoonFixed = (r: Vec3, b: BodyAxes): Vec3 => add(add(scale(b.x, r[0]), scale(b.y, r[1])), scale(b.z, r[2]));
 
 export class LunarFlight {
   phase: LunarPhase = 'APPROACH';
@@ -67,16 +57,16 @@ export class LunarFlight {
   private ascentDir: Vec3 = [1, 0, 0];
   private liftT = 0;
 
-  constructor(public t: number, private jdAt: (t: number) => number, state: { r: Vec3; v: Vec3; q: Quat }, public veh: LunarVehicle, private emit: (e: CapsuleEvent) => void = () => {}) {
+  constructor(public t: number, private jdAt: (t: number) => number, state: { r: Vec3; v: Vec3; q: Quat }, public veh: LunarVehicle, private emit: (e: CapsuleEvent) => void = () => {}, readonly body: BodyInfo = BODIES.moon) {
     this.r = [...state.r];
     this.v = [...state.v];
     this.q = [...state.q] as Quat;
-    this.spinAxis = moonBasis(jdAt(t)).z;
+    this.spinAxis = this.body.axes(jdAt(t)).z;
   }
 
   /* ---------------- 派生量 ---------------- */
   get alt() {
-    return norm(this.r) - R_MOON - (this.phase === 'LANDED' || this.legs > 0 ? LANDER_FOOT : 0);
+    return norm(this.r) - this.body.radius - (this.phase === 'LANDED' || this.legs > 0 ? LANDER_FOOT : 0);
   }
   get mass() {
     const s = this.veh;
@@ -84,7 +74,7 @@ export class LunarFlight {
   }
   /** 相对月面的速度 */
   get vSurf(): Vec3 {
-    return sub(this.v, cross(scale(this.spinAxis, MOON_SPIN), this.r));
+    return sub(this.v, cross(scale(this.spinAxis, this.body.spin), this.r));
   }
   /** 姿态由登月制导直接控制的阶段 */
   get guided() {
@@ -95,11 +85,11 @@ export class LunarFlight {
   }
   get orbit() {
     const rn = norm(this.r);
-    const e = dot(this.v, this.v) / 2 - MU_MOON / rn;
-    const a = -MU_MOON / (2 * e);
+    const e = dot(this.v, this.v) / 2 - this.body.mu / rn;
+    const a = -this.body.mu / (2 * e);
     const h = norm(cross(this.r, this.v));
-    const ecc = Math.sqrt(Math.max(0, 1 + (2 * e * h * h) / MU_MOON ** 2));
-    return { a, e: ecc, hp: a * (1 - ecc) - R_MOON, ha: ecc < 1 ? a * (1 + ecc) - R_MOON : -1, period: ecc < 1 ? 2 * Math.PI * Math.sqrt(a ** 3 / MU_MOON) : 0 };
+    const ecc = Math.sqrt(Math.max(0, 1 + (2 * e * h * h) / this.body.mu ** 2));
+    return { a, e: ecc, hp: a * (1 - ecc) - this.body.radius, ha: ecc < 1 ? a * (1 + ecc) - this.body.radius : -1, period: ecc < 1 ? 2 * Math.PI * Math.sqrt(a ** 3 / this.body.mu) : 0 };
   }
 
   private say(key: string, level: CapsuleEvent['level'], text: string, once = true) {
@@ -112,7 +102,7 @@ export class LunarFlight {
   save(): LunarSave | null {
     if (this.phase !== 'APPROACH' && this.phase !== 'ORBIT' && this.phase !== 'LANDED') return null;
     return {
-      phase: this.phase, r: this.r, v: this.v, separated: this.separated, prop: this.veh.prop, stageProp: this.veh.stageProp, legs: this.legs, dvUsed: this.dvUsed, touchdown: this.touchdown,
+      body: this.body.id, phase: this.phase, r: this.r, v: this.v, separated: this.separated, prop: this.veh.prop, stageProp: this.veh.stageProp, legs: this.legs, dvUsed: this.dvUsed, touchdown: this.touchdown,
       tDoi: Number.isFinite(this.tDoi) ? this.tDoi : null, fixed: this.fixed, landing: this.landing,
     };
   }
@@ -137,14 +127,14 @@ export class LunarFlight {
 
   /** 环月时启动落月：选太阳高度角合适的着陆区，在其对侧降轨。返回失败原因。 */
   descend(): string | null {
-    if (this.phase !== 'ORBIT') return '需要先进入环月轨道';
-    if (this.tDoi < Infinity) return '落月程序已经启动';
+    if (this.phase !== 'ORBIT') return `需要先进入${this.body.orbit}轨道`;
+    if (this.tDoi < Infinity) return '着陆程序已经启动';
     const o = this.orbit;
-    if (o.e > 0.05 || o.hp < 20e3 || o.ha > 400e3) return '环月轨道不是近圆低轨，无法自动落月';
+    if (o.e > 0.05 || o.hp < this.body.pdiAlt + 5e3 || o.ha > this.body.maxApo) return `${this.body.orbit}轨道不是近圆低轨，无法自动着陆`;
     const N = unit(cross(this.r, this.v)), X = unit(this.r), Y = cross(N, X);
-    const sun = unit(sunPosition(this.jdAt(this.t)));
+    const sun = this.body.sun(this.jdAt(this.t));
     // 从降轨点到着陆点约转过 180° 加制动航程角。
-    const arc = Math.PI + 0.17;
+    const arc = Math.PI + this.body.arc;
     const n = (2 * Math.PI) / o.period;
     let best = 0, score = -Infinity;
     for (let u = 0; u < 2 * Math.PI; u += 0.01) {
@@ -158,13 +148,15 @@ export class LunarFlight {
       if (s > score) (score = s), (best = wait);
     }
     this.tDoi = this.t + best;
-    this.say('ly-plan', 'major', `落月程序启动：${(best / 60).toFixed(0)} min 后降轨，近月点降至 15 km`, false);
+    this.say('ly-plan', 'major', `着陆程序启动：${(best / 60).toFixed(0)} min 后降轨，${this.body.peri}降至 ${(this.body.pdiAlt / 1000).toFixed(0)} km`, false);
     return null;
   }
 
   liftoff(): string | null {
     if (this.phase !== 'LANDED') return '登月舱尚未着陆';
-    if (this.veh.prop < 200) return '登月舱推进剂不足，无法起飞';
+    const ideal = this.veh.isp * G0 * Math.log((this.veh.dry + this.veh.prop) / this.veh.dry);
+    const need = Math.sqrt(this.body.mu / this.body.radius) * 1.06;
+    if (ideal < need) return `剩余推进剂只能提供 ${ideal.toFixed(0)} m/s，返回${this.body.orbit}轨道至少需要 ${need.toFixed(0)} m/s，无法起飞`;
     const up = unit(this.r);
     const east = unit(cross(this.spinAxis, up));
     this.ascentDir = east;
@@ -172,23 +164,24 @@ export class LunarFlight {
     this.liftT = this.t;
     this.fixed = null;
     this.r = addScaled(this.r, up, 0.02);
-    this.v = cross(scale(this.spinAxis, MOON_SPIN), this.r);
-    this.say('ly-lift', 'major', '登月舱主发动机点火，从月面起飞', false);
+    this.v = cross(scale(this.spinAxis, this.body.spin), this.r);
+    this.say('ly-lift', 'major', `登月舱主发动机点火，从${this.body.ground}起飞`, false);
     return null;
   }
 
   abort(): string | null {
     if (this.phase === 'ORBIT' && this.tDoi < Infinity) {
       this.tDoi = Infinity;
-      this.say('ly-abort', 'warn', '落月程序已取消，保持环月', false);
+      this.say('ly-abort', 'warn', `着陆程序已取消，保持${this.body.orbit}飞行`, false);
       return null;
     }
     if (this.phase !== 'BRAKING' && this.phase !== 'DESCENT' && this.phase !== 'COAST') return '当前阶段不需要中止';
+    if (this.body.id !== 'moon' && this.phase !== 'COAST') return `${this.body.name}着陆已经开始减速，剩余推进剂不够返回轨道，只能继续下降`;
     if (!this.separated) this.separate();
     this.ascentDir = unit(sub(this.v, scale(unit(this.r), dot(this.v, unit(this.r)))));
     this.liftT = this.t - 60;
     this.phase = 'ASCENT';
-    this.say('ly-abort', 'warn', '中止落月，登月舱转入上升返回环月轨道', false);
+    this.say('ly-abort', 'warn', `中止着陆，登月舱转入上升，返回${this.body.orbit}轨道`, false);
     return null;
   }
 
@@ -196,15 +189,15 @@ export class LunarFlight {
   private planCapture() {
     const rn = norm(this.r);
     if (dot(this.r, this.v) > 0) return;
-    const e = dot(this.v, this.v) / 2 - MU_MOON / rn;
-    const a = -MU_MOON / (2 * e);
+    const e = dot(this.v, this.v) / 2 - this.body.mu / rn;
+    const a = -this.body.mu / (2 * e);
     const h = norm(cross(this.r, this.v));
-    const ecc = Math.sqrt(1 + (2 * e * h * h) / MU_MOON ** 2);
+    const ecc = Math.sqrt(1 + (2 * e * h * h) / this.body.mu ** 2);
     if (ecc <= 1) return;
     const H = Math.acosh(Math.max(1, (1 - rn / a) / ecc));
-    const tp = (ecc * Math.sinh(H) - H) * Math.sqrt(-(a ** 3) / MU_MOON);
+    const tp = (ecc * Math.sinh(H) - H) * Math.sqrt(-(a ** 3) / this.body.mu);
     const rp = a * (1 - ecc);
-    const dv = Math.sqrt(2 * (e + MU_MOON / rp)) - Math.sqrt(MU_MOON / rp);
+    const dv = Math.sqrt(2 * (e + this.body.mu / rp)) - Math.sqrt(this.body.mu / rp);
     const ve = this.veh.stageIsp * G0;
     const burn = (this.mass * (1 - Math.exp(-dv / ve))) / (this.veh.stageThrust / ve);
     this.capture = { tIgn: this.t + tp - burn * 0.52 };
@@ -219,10 +212,10 @@ export class LunarFlight {
       this.throttle = 0;
       this.accel = 0;
       if (this.fixed) {
-        const b = moonBasis(this.jdAt(this.t));
+        const b = this.body.axes(this.jdAt(this.t));
         const bq = qFromBasis(b.x, b.y, b.z);
         this.r = fromMoonFixed(this.fixed.r, b);
-        this.v = cross(scale(b.z, MOON_SPIN), this.r);
+        this.v = cross(scale(b.z, this.body.spin), this.r);
         this.q = qMul(bq, this.fixed.q);
       }
       this.stepStage(dt);
@@ -237,11 +230,20 @@ export class LunarFlight {
     }
   }
 
-  private gravity(r: Vec3, earth: Vec3): Vec3 {
+  private gravity(r: Vec3, tide: { mu: number; r: Vec3 }): Vec3 {
     const rn = norm(r);
-    const d = sub(earth, r);
-    const d3 = norm(d) ** 3, e3 = norm(earth) ** 3;
-    return add(scale(r, -MU_MOON / rn ** 3), [0, 1, 2].map((k) => MU_EARTH * (d[k] / d3 - earth[k] / e3)) as Vec3);
+    const d = sub(tide.r, r);
+    const d3 = norm(d) ** 3, e3 = norm(tide.r) ** 3;
+    return add(scale(r, -this.body.mu / rn ** 3), [0, 1, 2].map((k) => tide.mu * (d[k] / d3 - tide.r[k] / e3)) as Vec3);
+  }
+
+  /** 稀薄大气的阻力加速度（惯性系），无大气时为零 */
+  private drag(r: Vec3, v: Vec3, mass: number): Vec3 {
+    const air = this.body.air;
+    const h = norm(r) - this.body.radius;
+    if (!air || h > 150e3) return [0, 0, 0];
+    const vr = sub(v, cross(scale(this.spinAxis, this.body.spin), r));
+    return scale(vr, (-0.5 * air.rho * Math.exp(-Math.max(0, h) / air.scale) * norm(vr) * DRAG_AREA) / mass);
   }
 
   private sub(h: number, ext: Vec3) {
@@ -266,9 +268,9 @@ export class LunarFlight {
         else this.veh.stageProp = Math.max(0, this.veh.stageProp - used);
       }
     }
-    const jd = this.jdAt(this.t);
-    const earth = scale(moonPosition(jd), -1);
-    const f = (r: Vec3) => add(this.gravity(r, earth), a);
+    const tide = this.body.tide(this.jdAt(this.t));
+    a = add(a, this.drag(this.r, this.v, this.mass));
+    const f = (r: Vec3) => add(this.gravity(r, tide), a);
     const a1 = f(this.r);
     const r2 = addScaled(this.r, this.v, h / 2), v2 = addScaled(this.v, a1, h / 2);
     const a2 = f(r2);
@@ -305,7 +307,7 @@ export class LunarFlight {
       if (!this.capture || this.t < this.capture.tIgn - 240) return null;
       // 目标为当前高度的圆轨道，速度增益方向即推力方向
       const N = unit(cross(this.r, this.v));
-      const want = scale(cross(N, up), Math.sqrt(MU_MOON / rn));
+      const want = scale(cross(N, up), Math.sqrt(this.body.mu / rn));
       const dv = sub(want, this.v);
       const mag = norm(dv);
       if (this.t < this.capture.tIgn) return { dir: unit(dv), acc: 0 };
@@ -313,7 +315,7 @@ export class LunarFlight {
       if (mag < 1.2) {
         this.phase = 'ORBIT';
         const o = this.orbit;
-        this.say('ly-orbit', 'success', `近月制动完成，进入环月轨道 ${(o.hp / 1000).toFixed(0)} × ${(o.ha / 1000).toFixed(0)} km`);
+        this.say('ly-orbit', 'success', `近月制动完成，进入${this.body.orbit}轨道 ${(o.hp / 1000).toFixed(0)} × ${(o.ha / 1000).toFixed(0)} km`);
         return null;
       }
       const amax = this.veh.stageThrust / this.mass;
@@ -328,18 +330,19 @@ export class LunarFlight {
     }
     if (this.phase === 'DEORBIT') {
       const o = this.orbit;
-      if (o.hp <= PDI_ALT || this.veh.stageProp <= 0) {
+      if (o.hp <= this.body.pdiAlt || this.veh.stageProp <= 0) {
         this.phase = 'COAST';
         this.tDoi = Infinity;
-        this.say('ly-coast', 'info', `降轨完成，近月点 ${(o.hp / 1000).toFixed(1)} km，滑行至动力下降点`, false);
+        this.say('ly-coast', 'info', `降轨完成，${this.body.peri} ${(o.hp / 1000).toFixed(1)} km，滑行至动力下降点`, false);
         return null;
       }
-      return { dir: scale(unit(this.v), -1), acc: Math.min(this.veh.stageThrust / this.mass, Math.max(0.35, (o.hp - PDI_ALT) / 9000)) };
+      return { dir: scale(unit(this.v), -1), acc: Math.min(this.veh.stageThrust / this.mass, Math.max(0.35, (o.hp - this.body.pdiAlt) / 9000)) };
     }
     if (this.phase === 'COAST') {
       const back = scale(unit(this.vSurf), -1);
       const slope = dot(this.v, up);
-      if (slope > -1 && this.alt < PDI_ALT * 1.6) {
+      // 有大气时阻力会继续压低轨道，不等到近心点就点火。
+      if ((slope > -1 && this.alt < this.body.pdiAlt * 1.6) || (this.body.air && this.alt < this.body.pdiAlt * 1.25)) {
         this.phase = 'BRAKING';
         this.legs = 0;
         this.say('ly-pdi', 'major', `动力下降开始：高度 ${(this.alt / 1000).toFixed(1)} km，速度 ${norm(this.vSurf).toFixed(0)} m/s`, false);
@@ -365,15 +368,15 @@ export class LunarFlight {
     }
     const F = this.separated ? this.veh.thrust : this.veh.stageThrust;
     const amax = (F / this.mass) * 0.94;
-    const gEff = MU_MOON / rn ** 2 - dot(this.v, this.v) / rn + (vv * vv) / rn;
+    const gEff = this.body.mu / rn ** 2 - dot(this.v, this.v) / rn + (vv * vv) / rn;
     const vhEnd = 28, vvEnd = -32;
     let ah = amax * 0.9, tgo = 1, av = 0;
     for (let k = 0; k < 4; k++) {
       tgo = Math.max(4, (vh - vhEnd) / Math.max(0.5, ah));
-      av = clamp(gEff + (6 * (GATE_ALT - this.alt)) / tgo ** 2 - (4 * vv + 2 * vvEnd) / tgo, -0.35 * amax, 0.92 * amax);
+      av = clamp(gEff + (6 * (this.body.gateAlt - this.alt)) / tgo ** 2 - (4 * vv + 2 * vvEnd) / tgo, -0.35 * amax, 0.92 * amax);
       ah = Math.sqrt(Math.max(0.05, amax * amax - av * av));
     }
-    if (vh < vhEnd + 6 || this.alt < GATE_ALT * 0.8) {
+    if (vh < vhEnd + 6 || this.alt < this.body.gateAlt * 0.8) {
       if (!this.separated) this.separate();
       this.phase = 'DESCENT';
       this.say('ly-gate', 'major', `主减速结束：高度 ${this.alt.toFixed(0)} m，水平速度 ${vh.toFixed(0)} m/s，转入接近段`, false);
@@ -396,7 +399,7 @@ export class LunarFlight {
     const vs = this.vSurf;
     const vv = dot(vs, up);
     const hz = sub(vs, scale(up, vv));
-    const g = MU_MOON / norm(this.r) ** 2;
+    const g = this.body.mu / norm(this.r) ** 2;
     const want = alt > 30 ? -Math.min(46, 1.2 + Math.sqrt(2 * 1.05 * (alt - 30)) * 0.86) : -1.2;
     if (alt < 100) this.say('ly-hover', 'info', '悬停避障，缓速下降');
     const amax = (this.veh.thrust / this.mass) * 0.96;
@@ -416,9 +419,9 @@ export class LunarFlight {
     if (this.t - this.liftT < 8) return { dir: up, acc: amax * 0.92 };
     this.legs = Math.max(0, this.legs);
     const vh = dot(this.v, flat);
-    const goalR = R_MOON + ASCENT_ALT;
-    const vc = Math.sqrt(MU_MOON * (2 / goalR - 2 / (goalR + R_MOON + ASCENT_APO)));
-    const g = MU_MOON / rn ** 2 - (vh * vh) / rn;
+    const goalR = this.body.radius + ASCENT_ALT;
+    const vc = Math.sqrt(this.body.mu * (2 / goalR - 2 / (goalR + this.body.radius + ASCENT_APO)));
+    const g = this.body.mu / rn ** 2 - (vh * vh) / rn;
     let ah = amax * 0.85, tgo = 1, av = 0;
     for (let k = 0; k < 12; k++) {
       tgo = Math.max(1.5, (vc - vh) / Math.max(0.5, ah));
@@ -430,7 +433,7 @@ export class LunarFlight {
       this.phase = 'ORBIT';
       const o = this.orbit;
       const ok = o.hp > 10e3;
-      this.say('ly-ascent-done', ok ? 'success' : 'fail', ok ? `登月舱重返环月轨道 ${(o.hp / 1000).toFixed(0)} × ${(o.ha / 1000).toFixed(0)} km，剩余推进剂 ${this.veh.prop.toFixed(0)} kg` : '推进剂耗尽，未能进入环月轨道', false);
+      this.say('ly-ascent-done', ok ? 'success' : 'fail', ok ? `登月舱重返${this.body.orbit}轨道 ${(o.hp / 1000).toFixed(0)} × ${(o.ha / 1000).toFixed(0)} km，剩余推进剂 ${this.veh.prop.toFixed(0)} kg` : `推进剂耗尽，未能进入${this.body.orbit}轨道`, false);
       return null;
     }
     const cross0 = sub(this.v, add(scale(up, vv), scale(flat, vh)));
@@ -454,13 +457,13 @@ export class LunarFlight {
     let left = h;
     while (left > 1e-9 && s.alive) {
       const k = Math.min(left, 2);
-      const a = scale(s.r, -MU_MOON / norm(s.r) ** 3);
+      const a = scale(s.r, -this.body.mu / norm(s.r) ** 3);
       s.r = addScaled(addScaled(s.r, s.v, k), a, (k * k) / 2);
       s.v = addScaled(s.v, a, k);
       left -= k;
-      if (norm(s.r) < R_MOON) {
+      if (norm(s.r) < this.body.radius) {
         s.alive = false;
-        this.say('ly-stage', 'info', `推进舱撞击月面，速度 ${(norm(s.v) / 1000).toFixed(2)} km/s`);
+        this.say('ly-stage', 'info', `推进舱撞击${this.body.ground}，速度 ${(norm(s.v) / 1000).toFixed(2)} km/s`);
       }
     }
     s.q = qIntegrate(s.q, s.w, h);
@@ -468,26 +471,26 @@ export class LunarFlight {
 
   private contact() {
     const up = unit(this.r);
-    if (norm(this.r) - R_MOON - LANDER_FOOT > 0 || (this.phase === 'ASCENT' && dot(this.v, up) > 0)) return;
+    if (norm(this.r) - this.body.radius - LANDER_FOOT > 0 || (this.phase === 'ASCENT' && dot(this.v, up) > 0)) return;
     const vs = this.vSurf;
     const vv = -dot(vs, up), vh = norm(add(vs, scale(up, vv)));
     const tilt = angleBetween(qRotate(this.q, [1, 0, 0]), up) / DEG;
     this.touchdown = vv;
     this.throttle = 0;
-    const b = moonBasis(this.jdAt(this.t));
+    const b = this.body.axes(this.jdAt(this.t));
     const f = toMoonFixed(up, b);
     const lat = Math.asin(clamp(f[2], -1, 1)) / DEG, lon = Math.atan2(f[1], f[0]) / DEG;
     this.landing = { lat, lon, t: this.t };
     const where = `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`;
-    this.r = scale(up, R_MOON + LANDER_FOOT);
+    this.r = scale(up, this.body.radius + LANDER_FOOT);
     const ok = vv < 3.5 && vh < 1.5 && tilt < 9 && this.legs >= 1 && this.separated;
     const z0 = qRotate(this.q, [0, 0, 1]);
     const z = unit(sub(z0, scale(up, dot(z0, up))));
     if (ok) this.q = qFromBasis(up, cross(z, up), z);
     this.fixed = { r: toMoonFixed(this.r, b), q: qMul(qConj(qFromBasis(b.x, b.y, b.z)), this.q) };
     this.phase = ok ? 'LANDED' : 'FAILED';
-    if (ok) this.say('ly-landed', 'success', `登月舱软着陆：${where}，触月速度 ${vv.toFixed(1)} m/s，剩余推进剂 ${this.veh.prop.toFixed(0)} kg`, false);
-    else this.say('ly-crash', 'fail', `着陆器撞击月面：${where}，竖直 ${vv.toFixed(0)} m/s，水平 ${vh.toFixed(0)} m/s`, false);
+    if (ok) this.say('ly-landed', 'success', `登月舱软着陆：${where}，触地速度 ${vv.toFixed(1)} m/s，剩余推进剂 ${this.veh.prop.toFixed(0)} kg`, false);
+    else this.say('ly-crash', 'fail', `着陆器撞击${this.body.ground}：${where}，竖直 ${vv.toFixed(0)} m/s，水平 ${vh.toFixed(0)} m/s`, false);
   }
 
   /** 下一次自动点火时刻 */
@@ -500,14 +503,14 @@ export class LunarFlight {
     const up = unit(this.r);
     const vs = this.vSurf;
     const vv = dot(vs, up);
-    const b = moonBasis(this.jdAt(this.t));
+    const b = this.body.axes(this.jdAt(this.t));
     const f = toMoonFixed(up, b);
     const jd = this.jdAt(this.t);
     return {
-      phase: this.phase, r: this.r, v: this.v, alt: this.alt, vVert: vv, vHoriz: norm(sub(vs, scale(up, vv))), lat: Math.asin(clamp(f[2], -1, 1)) / DEG, lon: Math.atan2(f[1], f[0]) / DEG,
+      body: this.body.id, phase: this.phase, r: this.r, v: this.v, alt: this.alt, vVert: vv, vHoriz: norm(sub(vs, scale(up, vv))), lat: Math.asin(clamp(f[2], -1, 1)) / DEG, lon: Math.atan2(f[1], f[0]) / DEG,
       throttle: this.throttle, accel: this.accel, dvUsed: this.dvUsed, separated: this.separated, legs: this.legs, prop: this.veh.prop, stageProp: this.veh.stageProp,
       hp: o.hp, ha: o.ha, period: o.period, tNext: this.snapshotNext(),
-      sunEl: Math.asin(clamp(dot(up, unit(sunPosition(jd))), -1, 1)) / DEG, touchdown: this.touchdown, landing: this.landing, frame: qFromBasis(b.x, b.y, b.z),
+      sunEl: Math.asin(clamp(dot(up, this.body.sun(jd)), -1, 1)) / DEG, touchdown: this.touchdown, landing: this.landing, frame: qFromBasis(b.x, b.y, b.z),
       stage: this.stage ? { r: this.stage.r, q: this.stage.q, alive: this.stage.alive } : null,
       sinceLanding: this.landing && this.phase === 'LANDED' ? this.t - this.landing.t : 0,
     };

@@ -8,7 +8,7 @@
  *   · 太阳翼展开改变惯量，按角动量守恒重新分配角速度
  */
 import {
-  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON, MU_MOON, J2,
+  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON, J2,
 } from '../constants';
 import {
   Quat, Vec3, Mat3, add, addScaled, clamp, cross, dot, norm, scale, sub, unit, neg, mulMV, inv3, DEG, RAD,
@@ -25,6 +25,7 @@ import { RecoveryFlight, planRecoveryFlight, recoveryReserveKg, standbyRecoveryS
 import { LauncherSpec, buildLauncherSpec, dragCoefficient, LAUNCH_SITES, FUELS } from '../vehicle/launcher';
 import { CapsuleReturn, planReturn } from './capsule';
 import { LunarFlight } from './lunar';
+import { BODIES, isLandingBody, type LandingBody } from '../env/bodies';
 import { capsuleConfig, landerConfig, massProperties, wheelAxes, facets, SatelliteConfig } from '../vehicle/spacecraft';
 import { ClosedLoopGuidance, BurnSegment, launchAzimuth, insertionTarget } from '../vehicle/guidance';
 import {
@@ -311,7 +312,7 @@ export class MissionSim {
         this.pilotCommand(c);
         break;
       case 'moon-orbit':
-        this.injectMoon(c.alt);
+        this.injectMoon(c.alt, isLandingBody(c.body) ? c.body : 'moon');
         break;
       case 'capsule':
         this.capsuleCommand(c);
@@ -1404,24 +1405,26 @@ export class MissionSim {
     }
   }
 
-  /** 进入月球附近：平动切换到月心系 */
-  private enterLunar() {
+  /** 进入月球或行星附近：平动切换到该天体的中心系 */
+  private enterLunar(id: LandingBody = 'moon') {
     const S = this.sat!;
     const l = this.cfg.satellite.lander!;
     const sc = this.cfg.satellite;
-    this.lunar = new LunarFlight(this.t, (t) => jdFromUnixMs(this.cfg.launchEpochMs + t * 1000), this.toMoon(S.r, S.v, S.q), {
+    const body = BODIES[id];
+    this.lunar = new LunarFlight(this.t, (t) => jdFromUnixMs(this.cfg.launchEpochMs + t * 1000), this.toMoon(S.r, S.v, S.q, id), {
       dry: l.dryMass, prop: Math.min(S.prop, l.propellant), stageDry: sc.dryMass - l.dryMass, stageProp: Math.max(0, S.prop - l.propellant),
-      stageThrust: sc.engine.thrust, stageIsp: sc.engine.isp, thrust: l.thrust, isp: l.isp,
-    }, this.emitShip);
+      stageThrust: sc.engine.thrust * body.thrust, stageIsp: sc.engine.isp, thrust: l.thrust * body.thrust, isp: l.isp,
+    }, this.emitShip, body);
   }
 
-  private moonState(t: number): { r: Vec3; v: Vec3 } {
+  private moonState(t: number, id: LandingBody = this.lunar?.body.id ?? 'moon'): { r: Vec3; v: Vec3 } {
     const jd = jdFromUnixMs(this.cfg.launchEpochMs + t * 1000);
     const h = 30 / 86400;
-    return { r: moonPosition(jd), v: scale(sub(moonPosition(jd + h), moonPosition(jd - h)), 1 / 60) };
+    const at = BODIES[id].position;
+    return { r: at(jd), v: scale(sub(at(jd + h), at(jd - h)), 1 / 60) };
   }
-  private toMoon(r: Vec3, v: Vec3, q: Quat) {
-    const m = this.moonState(this.t);
+  private toMoon(r: Vec3, v: Vec3, q: Quat, id: LandingBody) {
+    const m = this.moonState(this.t, id);
     return { r: sub(r, m.r), v: sub(v, m.v), q };
   }
 
@@ -1512,7 +1515,7 @@ export class MissionSim {
     S.sepT = s.t - s.age;
     Object.assign(S.settings, { mode: s.mode, law: s.law, actuator: s.actuator, autoSequence: s.auto, target: { ...s.target }, inertialQ: [...s.inertialQ], spin: { ...s.spin } });
     if (s.lunar) {
-      this.enterLunar();
+      this.enterLunar(s.lunar.body);
       this.lunar!.restore(s.lunar, S.q);
     }
     this.maneuvers = s.maneuvers.map((m) => ({ ...m, id: this.manId++, dv: norm(m.dvRtn), status: 'planned', delivered: 0 }));
@@ -1521,25 +1524,28 @@ export class MissionSim {
       const x = s.transfer;
       Object.assign(this.xfer, { stage: x.stage, tArr: x.tArr, miss: x.miss, minMoon: x.minMoon ?? Infinity, flags: new Set(x.flags) });
     } else this.xfer = null;
-    const where = this.lunar ? (this.lunar.phase === 'LANDED' ? '月面' : '月球附近') : fmtOrbit(rvToElements(S.r, S.v));
+    const where = this.lunar ? (this.lunar.phase === 'LANDED' ? this.lunar.body.ground : `${this.lunar.body.name}附近`) : fmtOrbit(rvToElements(S.r, S.v));
     this.result = { status: 'success', text: `从存档继续：${where}` };
     this.log('major', 'orbit', 'restore', `已载入飞行存档，从 T+${fmtMetText(s.t)} 继续，${where}`);
     return true;
   }
 
-  /** 跳过发射与奔月，直接从环月圆轨道开始 */
-  private injectMoon(altKm: number) {
+  /** 跳过发射与转移，直接从环绕月球或行星的圆轨道开始 */
+  private injectMoon(altKm: number, id: LandingBody) {
+    const body = BODIES[id];
     if (this.phase !== 'PRELAUNCH') return;
-    if (this.cfg.satellite.kind !== 'lanyue') return this.log('warn', 'orbit', 'inject', '环月轨道需要先选择揽月着陆器');
+    if (this.cfg.satellite.kind !== 'lanyue') return this.log('warn', 'orbit', 'inject', `${body.orbit}轨道需要先选择揽月着陆器`);
     this.t = 0;
     this.updateEphemeris();
-    const m = this.moonState(0);
-    const alt = clamp(altKm, 30, 300) * 1000;
-    const rn = R_MOON + alt;
-    // 轨道面接近白道面，光照与地球方位都随真实日期变化
-    const N = unit(add(unit(cross(m.r, m.v)), [0.1, 0.05, 0]));
-    const X = unit(cross(N, unit(this.sunCache.sun)));
-    const r = scale(X, rn), v = scale(cross(N, X), Math.sqrt(MU_MOON / rn));
+    const jd = jdFromUnixMs(this.cfg.launchEpochMs);
+    const m = this.moonState(0, id);
+    const lo = Math.min(...body.orbits), hi = Math.max(...body.orbits);
+    const alt = clamp(Number.isFinite(altKm) ? altKm : body.orbits[0], id === 'moon' ? 30 : lo, id === 'moon' ? 300 : hi) * 1000;
+    const rn = body.radius + alt;
+    // 环月轨道面接近白道面，行星轨道面接近赤道面，光照随真实日期变化
+    const N = unit(add(id === 'moon' ? unit(cross(m.r, m.v)) : body.axes(jd).z, [0.1, 0.05, 0]));
+    const X = unit(cross(N, body.sun(jd)));
+    const r = scale(X, rn), v = scale(cross(N, X), Math.sqrt(body.mu / rn));
     const R = this.rocket;
     R.r = add(r, m.r);
     R.v = add(v, m.v);
@@ -1559,12 +1565,12 @@ export class MissionSim {
     S.deploy = 1;
     S.settings.mode = 'NADIR';
     S.settings.autoSequence = false;
-    // 近月制动已消耗的推进剂
-    S.prop -= 6100;
-    this.enterLunar();
+    // 近月制动已消耗的推进剂。行星入轨由转移级完成，着陆器保持满载。
+    if (id === 'moon') S.prop -= 6100;
+    this.enterLunar(id);
     this.lunar!.phase = 'ORBIT';
-    this.result = { status: 'success', text: `已进入 ${(alt / 1000).toFixed(0)} km 环月轨道` };
-    this.log('major', 'orbit', 'moon-orbit', `直接从 ${(alt / 1000).toFixed(0)} km 环月圆轨道开始，可以启动落月程序`);
+    this.result = { status: 'success', text: `已进入 ${(alt / 1000).toFixed(0)} km ${body.orbit}轨道` };
+    this.log('major', 'orbit', 'moon-orbit', `直接从 ${(alt / 1000).toFixed(0)} km ${body.orbit}圆轨道开始，可以启动着陆程序`);
   }
 
   private satStep(dt: number) {
@@ -1576,7 +1582,7 @@ export class MissionSim {
     }
     if (this.lunar?.guided) return this.lunarStep(dt);
     const sc = this.activeConfig();
-    // 月球附近的对地、轨道参考均以月心为基准
+    // 月球或行星附近的对地、轨道参考均以该天体中心为基准
     const local = this.lunar ? { r: this.lunar.r, v: this.lunar.v } : { r: S.r, v: S.v };
     const env = this.cfg.env;
     const th = this.theta();
@@ -2414,7 +2420,7 @@ export class MissionSim {
       release: this.t - d.release.t < 90 ? d.release : undefined }));
     const stations: StationSnap[] = this.stations.map((s) => ({ id: s.id, name: s.name, lat: s.lat, lon: s.lon, el: s.el, az: s.az, range: s.range, visible: s.visible }));
     return {
-      t: this.t, utcMs: this.utcMs, phase: this.phase, gmst: th, sunEci: unit(this.sunCache.sun), moonEci: this.sunCache.moon,
+      t: this.t, utcMs: this.utcMs, phase: this.phase, gmst: th, sunEci: this.lunar ? this.lunar.body.sun(this.jd) : unit(this.sunCache.sun), moonEci: this.sunCache.moon,
       rocket, sat, debris, stations, maneuvers: this.maneuvers.slice(-12), stepDt: this.stepDt, result: this.result,
       pilot: { on: this.pilot.on, input: this.pilot.input, throttle: this.pilot.throttle },
       breakup: this.breakup,

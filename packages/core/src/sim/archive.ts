@@ -2,14 +2,16 @@
  * 飞行存档：在轨航天器的状态快照。
  * 存档保存在浏览器本地并可能被改动，恢复前必须经 sanitizeOrbitState 逐项校验。
  */
-import { R_EARTH, R_MOON } from '../constants';
+import { R_EARTH } from '../constants';
+import { BODIES, isLandingBody, type LandingBody } from '../env/bodies';
 import { clamp, norm, qNormalize, type Quat, type Vec3 } from '../math';
 import type { Actuator, AttMode, ControlLaw } from '../attitude/adcs';
 import type { LunarPhase } from './types';
 
 export interface LunarSave {
+  body: LandingBody;
   phase: Extract<LunarPhase, 'APPROACH' | 'ORBIT' | 'LANDED'>;
-  r: Vec3; // 月心惯性系
+  r: Vec3; // 天体中心惯性系
   v: Vec3;
   separated: boolean;
   prop: number;
@@ -85,12 +87,16 @@ export function sanitizeOrbitState(raw: unknown): OrbitState | null {
   let lunar: LunarSave | null = null;
   if (o.lunar && typeof o.lunar === 'object') {
     const l = o.lunar;
+    // 早期存档没有 body 字段，都在月球附近。
+    const body = l.body === undefined ? 'moon' : l.body;
+    if (!isLandingBody(body)) return null;
+    const R = BODIES[body].radius;
     const lr = vec(l.r, 3, 1e8) as Vec3;
     const phase = pick(l.phase, ['APPROACH', 'ORBIT', 'LANDED'] as const, 'ORBIT');
-    const fixed = l.fixed && typeof l.fixed === 'object' ? { r: vec(l.fixed.r, 3, 2e6) as Vec3, q: quat(l.fixed.q) } : null;
-    if (norm(lr) < R_MOON - 10 || (phase === 'LANDED') !== !!fixed || (fixed && Math.abs(norm(fixed.r) - R_MOON) > 50)) return null;
+    const fixed = l.fixed && typeof l.fixed === 'object' ? { r: vec(l.fixed.r, 3, 4e6) as Vec3, q: quat(l.fixed.q) } : null;
+    if (norm(lr) < R - 10 || (phase === 'LANDED') !== !!fixed || (fixed && Math.abs(norm(fixed.r) - R) > 50)) return null;
     lunar = {
-      phase, r: lr, v: vec(l.v, 3, 2e4) as Vec3, separated: l.separated === true || phase === 'LANDED',
+      body, phase, r: lr, v: vec(l.v, 3, 2e4) as Vec3, separated: l.separated === true || phase === 'LANDED',
       prop: num(l.prop, 0, 1e5, 0), stageProp: num(l.stageProp, 0, 1e5, 0), legs: num(l.legs, 0, 1, 0), dvUsed: num(l.dvUsed, 0, 2e4, 0), touchdown: num(l.touchdown, 0, 1e3, 0),
       tDoi: phase === 'ORBIT' ? opt(l.tDoi, o.t, o.t + 1e5) : null, fixed,
       landing: l.landing && typeof l.landing === 'object' ? { lat: num(l.landing.lat, -90, 90, 0), lon: num(l.landing.lon, -180, 180, 0), t: num(l.landing.t, 0, 3e8, 0) } : null,

@@ -2,8 +2,8 @@
  * 梦舟返回与揽月落月的操作面板。进程、读数与可用操作都来自遥测，
  * 状态栏、机位与底部读数共用这里的阶段名称。
  */
-import type { CapsuleSnap, LunarSnap, SatSnap, SimEvent, Telemetry } from '@rocket-up/core';
-import { RETURN_SITES } from '@rocket-up/core';
+import type { CapsuleSnap, LandingBody, LunarSnap, SatSnap, SimEvent, Telemetry } from '@rocket-up/core';
+import { BODIES, RETURN_SITES } from '@rocket-up/core';
 import { store } from '../net';
 import { chips, f, field, fmtDur, group, h, kvGrid, markChip, note, select } from './dom';
 import type { Reading } from './status';
@@ -30,21 +30,24 @@ const CAPSULE: Record<CapsuleSnap['phase'], string> = {
   SPLASHED: '安全溅落',
   FAILED: '着陆失败',
 };
-const LUNAR: Record<LunarSnap['phase'], string> = {
-  APPROACH: '飞近月球',
-  ORBIT: '环月飞行',
-  DEORBIT: '降轨点火',
-  COAST: '滑行下降',
-  BRAKING: '主减速',
-  DESCENT: '接近与避障',
-  LANDED: '月面工作',
-  ASCENT: '月面上升',
-  FAILED: '撞击月面',
+const lunarPhase = (L: LunarSnap) => {
+  const { name, ground, orbit } = BODIES[L.body];
+  return {
+    APPROACH: `飞近${name}`,
+    ORBIT: `${orbit}飞行`,
+    DEORBIT: '降轨点火',
+    COAST: '滑行下降',
+    BRAKING: '主减速',
+    DESCENT: '接近与避障',
+    LANDED: `${ground}工作`,
+    ASCENT: `${ground}上升`,
+    FAILED: `撞击${ground}`,
+  }[L.phase];
 };
 
 export function shipPhase(tm: Telemetry): string | null {
   if (tm.capsule) return CAPSULE[tm.capsule.phase];
-  if (tm.lunar) return tm.sat?.burning && tm.lunar.phase === 'APPROACH' ? '近月制动' : LUNAR[tm.lunar.phase];
+  if (tm.lunar) return tm.sat?.burning && tm.lunar.phase === 'APPROACH' ? '近月制动' : lunarPhase(tm.lunar);
   if (tm.returning && tm.sat && !tm.sat.burning) return '等待离轨制动';
   return null;
 }
@@ -67,7 +70,7 @@ export function shipReadings(tm: Telemetry): Reading[] | null {
   if (L) {
     const near = L.separated;
     return [
-      height('月面高度', L.alt),
+      height(L.body === 'moon' ? '月面高度' : '离地高度', L.alt),
       ['垂直速度', f(L.vVert, Math.abs(L.vVert) < 100 ? 1 : 0), 'm/s'],
       ['水平速度', f(L.vHoriz, L.vHoriz < 100 ? 1 : 0), 'm/s'],
       near ? ['剩余推进剂', f(L.prop / 1000, 2), 't'] : ['推进舱推进剂', f(L.stageProp / 1000, 2), 't'],
@@ -88,7 +91,7 @@ const EVENTS: Record<string, string> = {
   'cap-landed': '返回舱着陆',
   'ly-loi': '近月制动',
   'ly-orbit': '进入环月轨道',
-  'moon-orbit': '进入环月轨道',
+  'moon-orbit': '进入环绕轨道',
   'ly-doi': '降轨点火',
   'ly-coast': '滑行下降',
   'ly-pdi': '动力下降',
@@ -191,6 +194,7 @@ function track() {
 
 const CAP_STEPS = ['离轨制动', '服务舱分离', '大气再入', '引导伞减速', '主伞下降', '着陆'];
 const LUN_STEPS = ['近月制动', '环月飞行', '降轨滑行', '主减速', '接近与避障', '月面着陆'];
+const PLANET_STEPS = ['直接入轨', '环绕飞行', '降轨滑行', '主减速', '接近与避障', '软着陆'];
 const UP_STEPS = ['月面起飞', '重返环月轨道'];
 
 function capsuleAt(tm: Telemetry): [number, string] {
@@ -219,7 +223,7 @@ function lunarAt(tm: Telemetry): [string[], number, string] {
   if (L.phase === 'ASCENT') return [UP_STEPS, 0, `${f(L.alt / 1000, 1)} km`];
   if (L.phase === 'ORBIT' && L.separated) return [UP_STEPS, 2, ''];
   const at = { APPROACH: 0, ORBIT: 1, DEORBIT: 2, COAST: 2, BRAKING: 3, DESCENT: 4, LANDED: 6, FAILED: 5, ASCENT: 0 }[L.phase];
-  return [LUN_STEPS, at, L.phase === 'FAILED' ? '撞击损毁' : L.phase === 'DESCENT' && L.alt < 100 ? '悬停避障' : wait];
+  return [L.body === 'moon' ? LUN_STEPS : PLANET_STEPS, at, L.phase === 'FAILED' ? '撞击损毁' : L.phase === 'DESCENT' && L.alt < 100 ? '悬停避障' : wait];
 }
 
 const geo = (lat: number, lon: number) => `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`;
@@ -313,27 +317,30 @@ export function shipPanel(leap: () => Leap) {
     const rail = track();
     const go = skip();
     const kv = kvGrid([
-      { k: 'orbit', label: '环月轨道', wide: true },
+      { k: 'orbit', label: '环绕轨道', wide: true },
       { k: 'thr', label: '发动机推力', unit: '%' },
       { k: 'sun', label: '太阳高度角', unit: '°' },
       { k: 'prop', label: '登月舱推进剂', unit: 'kg' },
       { k: 'stage', label: '推进舱推进剂', unit: 'kg' },
-      { k: 'pos', label: '月面位置', wide: true },
+      { k: 'pos', label: '星下点', wide: true },
     ]);
     const L = tm.lunar;
     const out: (Node | null)[] = [rail.el];
     const send = (action: 'land' | 'liftoff' | 'abort') => () => store.command({ cmd: 'lander', action });
     if (!L) {
-      out.push(note('揽月由登月重型火箭送往月球，约三天后抵达并自动完成近月制动。也可以跳过奔月，直接从环月轨道开始。'));
+      out.push(note('揽月由登月重型火箭送往月球，约三天后抵达并自动完成近月制动。也可以跳过转移飞行，直接从环绕月球、火星或水星的轨道开始。'));
       if (tm.phase === 'PRELAUNCH') out.push(h('div', { class: 'row' }, moonStart()));
     } else {
       out.push(group('着陆器', kv.el));
-      if (L.phase === 'ORBIT' && !L.separated && L.tNext === null) out.push(note('程序会挑选日照合适的着陆点，随后自动降轨、分离推进舱、主减速和悬停避障。'), h('div', { class: 'row' }, button('启动落月程序', send('land'), 'go')));
+      if (L.phase === 'ORBIT' && !L.separated && L.tNext === null) out.push(note('程序会挑选日照合适的着陆点，随后自动降轨、分离推进舱、主减速和悬停避障。'), h('div', { class: 'row' }, button('启动着陆程序', send('land'), 'go')));
       else if (L.phase === 'LANDED') {
-        out.push(note(`触月速度 ${f(L.touchdown, 1)} m/s，着陆点 ${geo(L.lat, L.lon)}。`, 'ok'), h('div', { class: 'row' }, button('从月面起飞', send('liftoff'), 'go')));
+        out.push(note(`触地速度 ${f(L.touchdown, 1)} m/s，着陆点 ${geo(L.lat, L.lon)}。`, 'ok'));
+        if (L.body === 'moon') out.push(h('div', { class: 'row' }, button('从月面起飞', send('liftoff'), 'go')));
+        else out.push(note(`${BODIES[L.body].name}重力较大，剩余推进剂不够返回轨道，着陆器留在${BODIES[L.body].ground}工作。`));
       } else if (L.phase !== 'FAILED' && !(L.phase === 'ORBIT' && L.separated)) {
         out.push(h('div', { class: 'row' }, go.el));
-        if (L.phase !== 'APPROACH' && L.phase !== 'ASCENT' && L.phase !== 'DEORBIT') out.push(h('div', { class: 'row' }, button(L.phase === 'ORBIT' ? '取消落月' : '中止落月，返回环月轨道', send('abort'), 'secondary')));
+        const stuck = L.body !== 'moon' && (L.phase === 'BRAKING' || L.phase === 'DESCENT');
+        if (L.phase !== 'APPROACH' && L.phase !== 'ASCENT' && L.phase !== 'DEORBIT' && !stuck) out.push(h('div', { class: 'row' }, button(L.phase === 'ORBIT' ? '取消着陆' : `中止着陆，返回${BODIES[L.body].orbit}轨道`, send('abort'), 'secondary')));
       }
     }
     live = (t) => {
@@ -353,7 +360,7 @@ export function shipPanel(leap: () => Leap) {
 
   return {
     get title() {
-      return shipKind() === 'lanyue' ? '月面着陆' : '返回地球';
+      return shipKind() === 'lanyue' ? '着陆与起飞' : '返回地球';
     },
     render() {
       const tm = store.tm;
@@ -367,15 +374,37 @@ export function shipPanel(leap: () => Leap) {
   };
 }
 
-/** 跳过发射与奔月，直接从环月轨道开始 */
+const START_NOTE: Record<LandingBody, string> = {
+  moon: '从环月圆轨道开始，练习落月、月面工作与起飞。',
+  mars: '重力是月球的 2.3 倍，大气稀薄，不带防热罩与降落伞，全程靠发动机减速。发动机推力按 2.4 倍计算，着陆后推进剂不够返回轨道。',
+  mercury: '没有大气，环绕速度约 3 km/s，阳光比地球附近强六倍多。发动机推力按 2.4 倍计算，着陆后推进剂不够返回轨道。',
+};
+
+/** 跳过发射与转移飞行，直接从环绕月球、火星或水星的轨道开始 */
 export function moonStart() {
-  const v = { alt: '100' };
-  const go = h('button', { class: 'btn go', text: '直接从环月轨道开始' });
+  let body: LandingBody = 'moon';
+  let alt = '';
+  const about = note('');
+  const box = h('div', {});
+  const go = h('button', { class: 'btn go' });
+  const show = () => {
+    const B = BODIES[body];
+    alt = String(B.orbits[0]);
+    about.textContent = START_NOTE[body];
+    go.textContent = `直接从${B.orbit}轨道开始`;
+    box.replaceChildren(field('轨道高度', select([...B.orbits].sort((a, b) => a - b).map((k): [string, string] => [String(k), `${k} km`]), alt, (x) => (alt = x))));
+  };
+  const pick = chips(Object.values(BODIES).map((b): [string, string] => [b.id, b.name]), body, (v) => {
+    body = v as LandingBody;
+    markChip(pick, v);
+    show();
+  });
   go.addEventListener('click', () => {
-    store.command({ cmd: 'moon-orbit', alt: +v.alt });
+    store.command({ cmd: 'moon-orbit', alt: +alt, body });
     document.getElementById('flyClose')?.click();
   });
-  return h('div', { style: 'width:100%' }, field('环月高度', select([['60', '60 km'], ['100', '100 km'], ['200', '200 km']], v.alt, (x) => (v.alt = x))), h('div', { class: 'row' }, go));
+  show();
+  return h('div', { class: 'body-start' }, pick, about, box, h('div', { class: 'row' }, go));
 }
 
 /** 顶部状态条的内容，没有进行中的程序时为 null */
@@ -393,7 +422,7 @@ export function shipStrip(tm: Telemetry): [string, string][] | null {
   }
   if (L) {
     if (L.tNext !== null) parts.push(['点火倒计时', fmtDur(Math.max(0, L.tNext - tm.t))]);
-    if (L.phase === 'ORBIT') parts.push(['环月轨道', `${f(L.hp / 1000, 0)} × ${f(L.ha / 1000, 0)} km`]);
+    if (L.phase === 'ORBIT') parts.push([`${BODIES[L.body].orbit}轨道`, `${f(L.hp / 1000, 0)} × ${f(L.ha / 1000, 0)} km`]);
     if (L.phase === 'BRAKING' || L.phase === 'DESCENT' || L.phase === 'ASCENT') parts.push(['推力', f(L.throttle * 100, 0) + '%']);
     if (L.phase === 'LANDED') parts.push(['着陆点', geo(L.lat, L.lon)], ['太阳高度角', f(L.sunEl, 0) + '°']);
   }

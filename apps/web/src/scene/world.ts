@@ -177,10 +177,7 @@ export class World extends FlightCamera {
     const g = store.geometry,
       site = store.site;
     if (!g || !site) return;
-    this.debris.forEach((d) => {
-      d.obj.removeFromParent();
-      if (d.gas) disposeModels(d.gas);
-    });
+    this.debris.forEach((d) => this.dropDebris(d));
     this.debris.clear();
     this.core.release(this.rocket);
     this.ships.reset(this.sat);
@@ -400,8 +397,8 @@ export class World extends FlightCamera {
       const mp = this.ships.view.center.clone();
       const range = lunar ? Math.hypot(...lunar.r) / 1000 : X!.moonKm!;
       if (!this.orbitPivot) {
-        this.orbitPivot = { pos: mp, radius: 1737.4 };
-        this.orbitDist = Math.min(this.orbitDist, Math.max(6400, range * 1.6));
+        this.orbitPivot = { pos: mp, radius: this.ships.body.radius / 1000 };
+        this.orbitDist = Math.min(this.orbitDist, Math.max((this.ships.body.radius / 1000) * 3.7, range * 1.6));
       } else this.orbitPivot.pos.copy(mp);
     } else if (this.orbitPivot) {
       this.orbitPivot = null;
@@ -476,7 +473,8 @@ export class World extends FlightCamera {
     );
     this.earth.moon.visible = !onMoon;
     this.earth.moon.position.copy(this.ships.view.center);
-    this.earth.lunar(onMoon && lunar && lunar.alt < 60000 ? this.ships.ground!.up : null, sunDir);
+    this.earth.setBody(this.ships.body, this.ships.map);
+    this.earth.lunar(onMoon && lunar && lunar.alt < 60000 ? this.ships.ground!.up : null, sunDir, this.ships.body.air ? Math.exp(-lunar!.alt / this.ships.body.air.scale) : 0);
     this.clouds.update(this.camera, this.site, rk, R, padTime, sunDir, store.site!.alt);
     this.clouds.enabled &&= this.opts.clouds;
     const bloom = this.pipeline.bloom;
@@ -581,6 +579,15 @@ export class World extends FlightCamera {
     storm.value.set(shown ? air.cloud * (1 - ease(alt, 12, 30)) : 0, air.rain * under, fx.flash * under, Math.min(1, air.cloud * 0.72 + air.thunder * 0.28) * under);
   }
 
+  /** 残骸与箭体共用网格，这里只释放它自己的特效和实例缓冲 */
+  private dropDebris(d: { obj: THREE.Object3D; gas: THREE.Object3D | null; retro: { mesh: THREE.Object3D } | null; smoke: { mesh: THREE.Object3D } | null }) {
+    d.obj.removeFromParent();
+    for (const fx of [d.gas, d.retro?.mesh, d.smoke?.mesh]) if (fx) disposeModels(fx);
+    d.obj.traverse((o) => {
+      if (o instanceof THREE.InstancedMesh) o.dispose();
+    });
+  }
+
   private updateDebris(list: DebrisSnap[], b: Telemetry, a: Telemetry, f: number, focus: Vec3, t: number) {
     const seen = new Set<number>();
     for (const d of list) {
@@ -588,7 +595,8 @@ export class World extends FlightCamera {
       seen.add(d.id);
       let entry = this.debris.get(d.id);
       if (!entry) {
-        const { obj, gas } = this.rocket.cloneDebris(d.kind, d.index, !!d.release && t - d.release.t < 1.2);
+        const parts = this.rocket.cloneDebris(d.kind, d.index, !!d.release && t - d.release.t < 1.2);
+        const { obj, gas } = parts;
         obj.scale.setScalar(KM);
         this.scene.add(obj);
         const offset = new THREE.Vector3();
@@ -600,7 +608,7 @@ export class World extends FlightCamera {
             .applyQuaternion(bodyQuat(d.release.q))
             .multiplyScalar(KM);
         }
-        entry = { obj, gas, offset, born: d.release?.t ?? t };
+        entry = { ...parts, gas, offset, born: d.release?.t ?? t };
         this.debris.set(d.id, entry);
       }
       const prev = a.debris.find((x) => x.id === d.id),
@@ -610,6 +618,8 @@ export class World extends FlightCamera {
       // 参考点偏移固定在分离瞬间的惯性系，不能随滚转或浮动原点一起旋转。
       eciToScene(r, focus, entry.obj.position).addScaledVector(entry.offset, 1 - ease(t - entry.born, 12, 76));
       bodyQuat(q, entry.obj.quaternion);
+      entry.retro?.update(t - entry.born);
+      entry.smoke?.update(t - entry.born);
       if (entry.gas) {
         entry.gas.material.uniforms.elapsed.value = t - entry.born;
         if (t - entry.born > 1.2) {
@@ -622,8 +632,7 @@ export class World extends FlightCamera {
     }
     for (const [id, e] of this.debris)
       if (!seen.has(id)) {
-        e.obj.removeFromParent();
-        if (e.gas) disposeModels(e.gas);
+        this.dropDebris(e);
         this.debris.delete(id);
       }
   }
@@ -644,7 +653,7 @@ export class World extends FlightCamera {
     this.orbitTrail.position.copy(pivot);
     if (L && performance.now() - this.moonPathAt > 700) {
       this.moonPathAt = performance.now();
-      this.drawPath(conicPath(L.r, L.v));
+      this.drawPath(conicPath(L.r, L.v, this.ships.body));
     }
     this.orbitTrail.visible = this.opts.trail && this.orbitTrail.geometry.drawRange.count > 2;
     // 预测轨道
@@ -659,7 +668,7 @@ export class World extends FlightCamera {
   private moonlight(sun: THREE.Vector3) {
     const p = this.ships.view.center.clone().negate().add(this.focusPos);
     const along = p.dot(sun);
-    return along > 0 ? 1 : ease(Math.sqrt(Math.max(0, p.lengthSq() - along * along)), 1734, 1739);
+    return along > 0 ? 1 : ease(Math.sqrt(Math.max(0, p.lengthSq() - along * along)) - this.ships.body.radius / 1000, -3.4, 1.6);
   }
 
   setOrbitPath(path: Vec3[]) {
@@ -695,7 +704,7 @@ export class World extends FlightCamera {
       if (C && this.core.site && this.mode === 'orbit')
         want.set('lz', { text: C.site.label, pos: this.core.site.frame.position.clone(), cls: 'station' });
       if (this.mode === 'orbit' && (tm.transfer?.kind === 'moon' || this.camera.position.distanceTo(center) > 60000))
-        want.set('moon', { text: '月球', pos: this.earth.moon.position.clone(), cls: '' });
+        want.set('moon', { text: this.ships.body.name, pos: this.earth.moon.position.clone(), cls: '' });
       if (tm.sat && this.sat && (this.mode === 'orbit' || this.camera.position.distanceTo(this.sat.root.position) > 2))
         want.set('sat', { text: SHIP_NAME[store.geometry?.satellite.kind ?? 'satellite'], pos: this.sat.root.position.clone(), cls: '' });
       for (const d of tm.debris) {
@@ -777,9 +786,8 @@ function airVelocity(S: SatSnap): Vec3 {
   return [S.v[0] + w * S.r[1], S.v[1] - w * S.r[0], S.v[2]];
 }
 
-/** 月心二体轨道的一圈，双曲线时画出近月段 */
-function conicPath(r: Vec3, v: Vec3): Vec3[] {
-  const mu = 4.9028e12;
+/** 天体中心二体轨道的一圈，双曲线时画出近心段 */
+function conicPath(r: Vec3, v: Vec3, { mu, radius }: { mu: number; radius: number }): Vec3[] {
   const rn = Math.hypot(...r);
   const h: Vec3 = [r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2], r[0] * v[1] - r[1] * v[0]];
   const hn = Math.hypot(...h);
@@ -797,7 +805,7 @@ function conicPath(r: Vec3, v: Vec3): Vec3[] {
   for (let i = 0; i <= 256; i++) {
     const nu = -lim + (2 * lim * i) / 256;
     const d = p / (1 + e * Math.cos(nu));
-    if (d > 1.2e8 || d < 1.7374e6 * 0.999) continue;
+    if (d > 1.2e8 || d < radius * 0.999) continue;
     const c = Math.cos(nu - now) * d,
       s = Math.sin(nu - now) * d;
     out.push([c * X[0] + s * Y[0], c * X[1] + s * Y[1], c * X[2] + s * Y[2]]);

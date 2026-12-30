@@ -1,6 +1,6 @@
 /** 飞行存档：在轨状态保存在本机浏览器，可随时载入继续飞行。 */
 import type { Telemetry } from '@rocket-up/core';
-import { R_EARTH } from '@rocket-up/core';
+import { BODIES, R_EARTH } from '@rocket-up/core';
 import { store } from '../net';
 import type { World } from '../scene/world';
 import { h, group, note, f, fmtMet } from './dom';
@@ -49,7 +49,7 @@ export function parseFlights(raw: string | null): Flight[] {
 /** 存档条目里的位置说明 */
 export function whereText(tm: Telemetry): string {
   const L = tm.lunar, S = tm.sat;
-  if (L) return L.phase === 'LANDED' ? '月面' : L.phase === 'ORBIT' ? `环月 ${f(L.hp / 1000, 0)} × ${f(L.ha / 1000, 0)} km` : '接近月球';
+  if (L) return L.phase === 'LANDED' ? BODIES[L.body].ground : L.phase === 'ORBIT' ? `${BODIES[L.body].orbit} ${f(L.hp / 1000, 0)} × ${f(L.ha / 1000, 0)} km` : '接近月球';
   if (!S) return '';
   if (S.el.e >= 1 || S.el.ha < 0) return `逃逸飞行，距地心 ${f((S.alt + R_EARTH) / 1e7, 1)} 万 km`;
   if (tm.transfer && tm.transfer.stage !== 'parking') return `奔月途中，高度 ${f(S.alt / 1e7, 1)} 万 km`;
