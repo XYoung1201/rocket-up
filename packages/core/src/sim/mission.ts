@@ -2463,8 +2463,9 @@ export class MissionSim {
     return { past: [], future: out };
   }
 
-  /** 预测轨道（惯性系折线，开普勒 + J2），供 3D 轨道线 */
+  /** 预测轨道（地心惯性系折线，开普勒 + J2），供 3D 轨道线。环绕或着陆在其他天体时为空，界面按该天体的二体轨道绘制。 */
   orbitPath(n = 256): Vec3[] {
+    if (this.lunar) return [];
     const obj = this.sat ?? (this.rocket.liftoff ? this.rocket : null);
     if (!obj) return [];
     const el = rvToElements(obj.r, obj.v);
@@ -2488,8 +2489,9 @@ export class MissionSim {
           h = Math.min(h, Math.max(20, dm / 1.5e5) * 8);
           if (dm < 6e7) hs = Math.max(5, dm / 4e5);
         }
-        const nsub = Math.max(1, Math.ceil(h / hs));
+        // 先截到剩余时长再分子步：远离地球时 h 可达数年，按它分步会白算几十万次。
         h = Math.min(h, span - t);
+        const nsub = Math.max(1, Math.ceil(h / hs));
         for (let k = 0; k < nsub; k++) {
           const jd = this.jd + (t + (k * h) / nsub) / 86400;
           const moon = third ? moonPosition(jd) : null;
