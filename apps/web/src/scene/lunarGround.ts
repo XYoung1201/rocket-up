@@ -20,6 +20,15 @@ const LAYERS = [
   { size: 31, turn: 5.3, gain: 0.7 },
   { size: 4.3, turn: 0.9, gain: 0.55 },
 ];
+/** 细颗粒与沙纹所用噪声的平铺频率 1/m */
+export const GRAIN = [0.0021, 0.037, 0.61, 5.3, 0.0009];
+/** 两组沙纹沿东、北方向的波数 rad/m */
+const RIPPLES = [
+  [2.3, 0.7],
+  [0.27, 0.09],
+];
+/** 噪声坐标整体平移的整数周期。画面中看得清颗粒的范围内坐标保持为正，部分软件渲染器对负坐标不做平铺。 */
+const SHIFT = 1024;
 /** 各天体的地表差异：层高度系数、反照率范围、色调与岩块颜色 */
 interface Look {
   gain: number[];
@@ -210,6 +219,8 @@ export class LunarGround {
     origin: { value: new T.Vector4() },
     outer: { value: 1000 },
     grainMap: { value: noiseMap },
+    grain: { value: GRAIN.map(() => new T.Vector2()) },
+    ripple: { value: new T.Vector2() },
     toSun: { value: new T.Vector3(0, 1, 0) },
     moonMap: { value: null as T.Texture | null },
     scour: { value: 0 },
@@ -294,7 +305,7 @@ export class LunarGround {
           vec3 transformed=vec3(${R}.*e,-2.*${R}.*pow(sin(th*.5),2.),-${R}.*n)+upLocal*lift;`,
         );
       s.fragmentShader = s.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform sampler2D grainMap,moonMap;uniform mat3 normalMatrix;uniform vec3 toSun;uniform float scour;\nvec3 bumpy;float sunlit;\n' + common)
+        .replace('#include <common>', '#include <common>\nuniform sampler2D grainMap,moonMap;uniform vec2 grain['+GRAIN.length+'],ripple;uniform mat3 normalMatrix;uniform vec3 toSun;uniform float scour;\nvec3 bumpy;float sunlit;\n' + common)
         .replace(
           '#include <map_fragment>',
           /* glsl */ `
@@ -336,22 +347,22 @@ export class LunarGround {
           float lum=dot(tone,vec3(.33));
           // 全球底图自带阴影，贴近时只取其平均明暗。
           float albedo=mix(${look.albedo[0].toFixed(3)},${look.albedo[1].toFixed(3)},smoothstep(${look.windy ? '.12,.62' : '.02,.52'},lum));
-          float g1=texture2D(grainMap,ground*.0021).r,g2=texture2D(grainMap,ground*.037).g,g3=texture2D(grainMap,ground*.61).b,g4=texture2D(grainMap,ground*5.3).a;
+          float g1=texture2D(grainMap,grain[0]+ground*${GRAIN[0]}).r,g2=texture2D(grainMap,grain[1]+ground*${GRAIN[1]}).g,g3=texture2D(grainMap,grain[2]+ground*${GRAIN[2]}).b,g4=texture2D(grainMap,grain[3]+ground*${GRAIN[3]}).a;
           float closeUp=1.-smoothstep(20.,160.,length(vViewPosition)*1000.);
           albedo*=.82+.36*g1+.14*(g2-.5)+closeUp*(.3*(g3-.5)+.24*(g4-.5));
           albedo*=1.+.75*min(bright,1.);
           float blast=scour*(1.-smoothstep(3.,19.,distance(ground,site)*(1.+.5*(g2-.5))));
           albedo*=1.+.28*blast;
           slope*=1.-.55*blast;
-          slope+=closeUp*.34*(vec2(texture2D(grainMap,ground*.61+.13).b,texture2D(grainMap,ground*.61+.57).b)-.5);
+          slope+=closeUp*.34*(vec2(texture2D(grainMap,grain[2]+ground*${GRAIN[2]}+.13).b,texture2D(grainMap,grain[2]+ground*${GRAIN[2]}+.57).b)-.5);
           ${
             look.windy
               ? /* glsl */ `
           // 风成沙纹：两组波长，走向随地形缓慢弯曲，只在平缓处成片出现。
           float bend=g1*9.+g2*1.4;
-          float field=smoothstep(.42,.62,texture2D(grainMap,ground*.0009+.31).g)*(1.-smoothstep(.2,.5,length(slope)));
+          float field=smoothstep(.42,.62,texture2D(grainMap,grain[4]+ground*${GRAIN[4]}+.31).g)*(1.-smoothstep(.2,.5,length(slope)));
           float far1=1.-smoothstep(.12,.4,length(fwidth(ground))*.36),far2=1.-smoothstep(.12,.4,length(fwidth(ground))*.043);
-          float w1=ground.x*2.3+ground.y*.7+bend,w2=ground.x*.27+ground.y*.09+bend*.8;
+          float w1=ripple.x+dot(ground,vec2(${RIPPLES[0]}))+bend,w2=ripple.y+dot(ground,vec2(${RIPPLES[1]}))+bend*.8;
           slope+=field*(vec2(.96,.29)*cos(w1)*.13*far1+vec2(.95,.31)*cos(w2)*.17*far2)*(1.-blast);
           albedo*=1.+field*(.07*sin(w1)*far1+.1*sin(w2)*far2);`
               : ''
@@ -513,6 +524,11 @@ export class LunarGround {
         w = (s * x + c * y) / l.size;
       this.uniforms.layer.value[i].set(u - Math.floor(u), w - Math.floor(w), 1 / l.size, this.look.gain[i]);
     });
+    // 颗粒与沙纹也以天体固连坐标为准，否则会跟着相机在地面上滑动
+    const frac = (v: number) => v - Math.floor(v);
+    GRAIN.forEach((k, i) => this.uniforms.grain.value[i].set(frac(x * k) + SHIFT, frac(y * k) + SHIFT));
+    const [w1, w2] = RIPPLES.map(([e, n]) => (x * e + y * n) % TAU);
+    this.uniforms.ripple.value.set(w1, w2);
     if (this.home) this.uniforms.site.value.set(wrap((this.home.lon - lon)) * this.stretch * this.R, (this.home.lat - lat) * this.R);
   }
 
