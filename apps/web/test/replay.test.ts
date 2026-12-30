@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MissionConfig, SimEvent, Telemetry } from '@rocket-up/core';
+import { Store } from '../src/net';
 import { MAX_FRAMES, Player, Recorder } from '../src/replay';
 import { buildReport, verdict } from '../src/ui/report';
 
@@ -59,6 +60,48 @@ describe('回放', () => {
     expect(p.t).toBe(0);
     p.seek(1e9);
     expect(p.t).toBe(501);
+  });
+});
+
+describe('暂停指令送达前仍在飞行的一段', () => {
+  const orbit = (t: number) => ({ ...tm(t, true), maneuvers: [], sat: { ...coast, el: { hp: 0, ha: 0 }, w: [0, 0, 0], power: { soc: 1, gen: 0 } } }) as unknown as Telemetry;
+  function flying() {
+    const store = new Store();
+    const sent: any[] = [];
+    store.send = (o) => (sent.push(o), true);
+    const get = (t: number, running = true, events: unknown[] = []) => (store as any).onMsg({ type: 'tm', tm: orbit(t), events, warp: 20, effWarp: 20, running });
+    for (let t = 0; t <= 100; t += 2) get(t);
+    return { store, sent, get };
+  }
+  it('接到回放末尾并计入记录与曲线，退出后画面连续', () => {
+    const { store, sent, get } = flying();
+    expect(store.startReplay()).toBe(true);
+    for (let t = 102; t <= 128; t += 2) get(t, t < 128, t === 110 ? [{ id: 9, t: 110, key: 'x', text: '', level: 'info' }] : []);
+    get(128, false);
+    expect(store.tm!.t).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(store.replay!.end).toBe(128);
+    expect(store.record.frames.filter((f) => f.t > 100)).toHaveLength(14);
+    expect(store.hist.filter((s) => s.t > 100)).toHaveLength(14);
+    expect(store.recorded().map((e) => e.id)).toEqual([9]);
+    expect(store.latest()!.t).toBe(128);
+    store.replay!.seek(120);
+    store.advanceReplay(0);
+    expect(store.events).toHaveLength(1);
+    const heard: number[] = [];
+    store.on('events', () => heard.push(...store.newEvents.map((e) => e.id)));
+    store.stopReplay();
+    expect(store.tm!.t).toBe(128);
+    expect(store.events).toHaveLength(1);
+    expect(heard).toEqual([9]);
+    expect([store.running, store.warp]).toEqual([false, 20]);
+    expect(sent.map((x) => x.action)).toEqual(['pause', 'resume']);
+  });
+  it('暂停指令随断线丢失时，重连后补发', () => {
+    const { store, sent } = flying();
+    store.startReplay();
+    (store as any).onMsg({ type: 'resumed', config: {}, plan: null, planning: false });
+    expect(sent.map((x) => x.action)).toEqual(['pause', 'pause']);
   });
 });
 

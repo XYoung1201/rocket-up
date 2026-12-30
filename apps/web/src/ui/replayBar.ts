@@ -72,6 +72,7 @@ export class ReplayBar {
       this.nudge(d);
     });
     store.on('replay', () => this.toggle());
+    store.on('reel', () => this.mark());
     store.on('clock', () => store.replay && this.update());
   }
 
@@ -85,9 +86,14 @@ export class ReplayBar {
     const p = store.replay;
     this.root.hidden = !p;
     document.body.classList.toggle('replaying', !!p);
+    this.playing = null;
+    this.mark();
+  }
+
+  private mark() {
+    const p = store.replay;
     this.track.querySelectorAll('.rp-mark').forEach((x) => x.remove());
     this.marks = [];
-    this.playing = null;
     if (!p) return;
     for (const e of store.recorded()) {
       const name = eventName(e);

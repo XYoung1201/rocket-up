@@ -64,6 +64,15 @@ export class Player {
     for (let i = 1; i < frames.length; i++) this.reel.push(this.reel[i - 1] + Math.min(REEL_CAP, frames[i].t - frames[i - 1].t));
   }
 
+  /** 接上开始回放后才收到的一帧 */
+  extend(tm: Telemetry) {
+    const gap = tm.t - this.end;
+    if (gap <= 0) return false;
+    this.frames.push(tm);
+    this.reel.push(this.reel[this.reel.length - 1] + Math.min(REEL_CAP, gap));
+    return true;
+  }
+
   get start() {
     return this.frames[0].t;
   }

@@ -160,12 +160,12 @@ export class Store {
   /** 正在回放时为播放器，画面和仪表改读它的遥测 */
   replay: Player | null = null;
   private fresh = false;
-  private held: { tm: Telemetry; events: SimEvent[]; running: boolean; warp: number; effWarp: number; orbit: Vec3[]; ground: number[][]; queue: any[] } | null = null;
+  private held: { tm: Telemetry; events: SimEvent[]; running: boolean; warp: number; effWarp: number; orbit: Vec3[]; ground: number[][]; fresh: SimEvent[] } | null = null;
 
   startReplay(at?: number) {
     const frames = this.record.frames;
     if (this.replay || frames.length < 12 || !this.tm) return false;
-    this.held = { tm: this.tm, events: this.events, running: this.running, warp: this.warp, effWarp: this.effWarp, orbit: this.orbitPath, ground: this.groundFuture, queue: [] };
+    this.held = { tm: this.tm, events: [...this.events], running: this.running, warp: this.warp, effWarp: this.effWarp, orbit: this.orbitPath, ground: this.groundFuture, fresh: [] };
     this.control('pause');
     this.replay = new Player([...frames]);
     this.orbitPath = [];
@@ -184,8 +184,13 @@ export class Store {
     this.held = null;
     this.frames = [];
     Object.assign(this, { tm: h.tm, events: h.events, warp: h.warp, effWarp: h.effWarp, orbitPath: h.orbit, groundFuture: h.ground });
-    for (const m of h.queue) this.onMsg(m);
-    if (!this.frames.length) this.frames = [{ recv: performance.now(), tm: this.tm! }];
+    this.running = false;
+    this.frames = [{ recv: performance.now(), tm: h.tm }];
+    if (h.fresh.length) {
+      this.newEvents = h.fresh;
+      this.emit('events');
+    }
+    this.emit('tm');
     this.emit('paths');
     if (resume && h.running && this.tm!.phase !== 'FAILED') this.control('resume');
     this.emit('replay');
@@ -282,12 +287,7 @@ export class Store {
   private onMsg(m: any) {
     if (m.type === 'tm' && m.events?.length) this.seen = m.events[m.events.length - 1].id;
     if (this.held && (m.type === 'tm' || m.type === 'paths' || m.type === 'clock')) {
-      // 仿真已暂停，只留最后一帧和带事件的帧，退出回放时补上。
-      if (m.type === 'tm') {
-        const q = this.held.queue;
-        if (q.length && !q[q.length - 1].events?.length) q.pop();
-        q.push(m);
-      }
+      this.absorb(m);
       return;
     }
     switch (m.type) {
@@ -301,6 +301,8 @@ export class Store {
         this.plan = m.plan;
         this.planning = m.planning;
         this.emit('plan');
+        // 进入回放时的暂停可能随断线丢失
+        if (this.held) this.send({ type: 'control', action: 'pause' });
         this.emit('resumed');
         break;
       case 'hello':
@@ -384,21 +386,12 @@ export class Store {
         this.frames.push({ recv: performance.now(), tm });
         if (this.frames.length > 8) this.frames.shift();
         this.tm = tm;
-        if (tm.rocket) this.peakDynQ = tm.t <= 0 ? 0 : Math.max(this.peakDynQ, tm.rocket.dynQ);
         if (m.events?.length) {
-          for (const e of m.events as SimEvent[]) {
-            this.events.push(e);
-            const im = /(.+)落区：(-?[\d.]+)°, (-?[\d.]+)°/.exec(e.text);
-            if (im) this.impacts.push({ label: im[1], lat: +im[2], lon: +im[3] });
-            const bk = /^卫星再入解体：(-?[\d.]+)°, (-?[\d.]+)°/.exec(e.text);
-            if (bk) this.impacts.push({ label: '卫星解体', lat: +bk[1], lon: +bk[2] });
-          }
-          if (this.events.length > 800) this.events.splice(0, this.events.length - 800);
+          this.log(this.events, m.events);
           this.newEvents = m.events;
           this.emit('events');
         }
-        this.sample(tm);
-        this.record.push(tm);
+        this.keep(tm, m.effWarp);
         this.emit('tm');
         break;
       }
@@ -406,10 +399,45 @@ export class Store {
   }
   newEvents: SimEvent[] = [];
 
-  private sample(tm: Telemetry) {
+  /**
+   * 回放期间收到的消息。暂停指令要经过一次网络往返才生效，高倍率时任务会先多飞一段，
+   * 这一段接到回放末尾并照常计入记录，退出回放后画面才能接上。
+   */
+  private absorb(m: any) {
+    const h = this.held!;
+    if (m.type === 'paths') Object.assign(h, { orbit: m.orbit, ground: m.ground });
+    if (m.type !== 'tm') return;
+    const events: SimEvent[] = m.events ?? [];
+    h.tm = m.tm;
+    h.effWarp = m.effWarp;
+    h.fresh.push(...events);
+    this.log(h.events, events);
+    this.keep(m.tm, m.effWarp);
+    if (this.replay!.extend(m.tm) || events.length) this.emit('reel');
+  }
+
+  private log(list: SimEvent[], fresh: SimEvent[]) {
+    for (const e of fresh) {
+      list.push(e);
+      const im = /(.+)落区：(-?[\d.]+)°, (-?[\d.]+)°/.exec(e.text);
+      if (im) this.impacts.push({ label: im[1], lat: +im[2], lon: +im[3] });
+      const bk = /^卫星再入解体：(-?[\d.]+)°, (-?[\d.]+)°/.exec(e.text);
+      if (bk) this.impacts.push({ label: '卫星解体', lat: +bk[1], lon: +bk[2] });
+    }
+    if (list.length > 800) list.splice(0, list.length - 800);
+  }
+
+  /** 计入峰值、曲线与飞行记录 */
+  private keep(tm: Telemetry, rate: number) {
+    if (tm.rocket) this.peakDynQ = tm.t <= 0 ? 0 : Math.max(this.peakDynQ, tm.rocket.dynQ);
+    this.sample(tm, rate);
+    this.record.push(tm);
+  }
+
+  private sample(tm: Telemetry, rate: number) {
     if (tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN') return;
     const R = tm.rocket, S = tm.sat;
-    const step = tm.phase === 'ASCENT' ? 0.5 : Math.max(1, this.effWarp / 30);
+    const step = tm.phase === 'ASCENT' ? 0.5 : Math.max(1, rate / 30);
     if (tm.t - this.lastHistT < step) return;
     this.lastHistT = tm.t;
     const C = tm.recovery;
