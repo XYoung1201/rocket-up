@@ -392,7 +392,7 @@ export class World extends FlightCamera {
       this.orbitDist = Math.max(this.orbitDist, RE * 1.2);
     }
     if (this.mode === 'core' || this.mode === 'landing') {
-      this.followCore(C!, this.core, rk, focus, center, gmst, dtReal);
+      this.followCore(C!, this.core, rk, focus, center, gmst, dtReal, this.coreBlast);
       // 上升段主箭已在数百公里外，近景的装配体积和尾迹都不参与本机位。
       this.satGhost.visible = false;
     } else this.follow(this.site, rk, sat, R, S, center, dtReal, t, delta, age('booster'), age('fairing'));

@@ -193,6 +193,7 @@ export class FlightCamera {
     center: T.Vector3,
     gmst: number,
     dt: number,
+    blast: { active: boolean; age: number; scale: number },
   ) {
     const cam = this.camera;
     const frame = this.aperture(dt);
@@ -228,18 +229,35 @@ export class FlightCamera {
       const range = 0.27 * Math.max(0.25, Math.min(4, this.zoom));
       cam.position.copy(pad).addScaledVector(dir, range).addScaledVector(up, 0.004);
       site.clampCameraAboveGround(cam.position);
+      // 坠毁后以落点为准：机位退到爆炸之外，视线抬高到烟柱中部。
+      const hit = C.failed && blast.active ? 1 - Math.exp(-blast.age * 1.3) : 0;
+      const size = blast.scale * KM;
+      if (hit > 0) {
+        const away = cam.position.clone().sub(base);
+        away.addScaledVector(up, -away.dot(up));
+        const gap = away.length();
+        if (gap < 1e-6) away.copy(dir);
+        cam.position.addScaledVector(away.normalize(), Math.max(0, size * 5 - gap) * hit);
+        site.clampCameraAboveGround(cam.position);
+        middle.lerp(base.clone().addScaledVector(up, size * (0.55 + 0.75 * (1 - Math.exp(-blast.age * 0.45)))), hit);
+      }
       const track = C.active ? 1 - ease(height, 34, 62) : 0;
+      // 偏离场坪的箭体不会落进预设构图，低空也继续跟着它。
+      const offset = base.clone().sub(pad);
+      offset.addScaledVector(up, -offset.dot(up));
+      const stray = Math.max(hit, ease(offset.length(), 0.05, 0.13));
       const ground = pad.clone().addScaledVector(up, H * (0.62 + this.pan));
       const line = ground.clone().sub(cam.position).normalize();
       const aim = middle.clone().sub(cam.position);
       const far = aim.length();
-      line.lerp(aim.normalize(), track * ease(height, 0.0, 0.12) * 0.86 + track * 0.14).normalize();
+      line.lerp(aim.normalize(), track * lerp(ease(height, 0.0, 0.12) * 0.86 + 0.14, 1, stray)).normalize();
       target.copy(cam.position).addScaledVector(line, lerp(range, far, track));
       // 从下方仰视时箭体被透视压短，按投影长度取景。
       const along = Math.abs(axis.dot(line));
       const tele = Math.max(H * (0.24 + 0.78 * Math.sqrt(Math.max(0, 1 - along * along))), far * 0.0022) / far;
       const open = (H * 0.86) / range;
       tangent = lerp(open, Math.min(open, tele * this.zoom), track * ease(height, 0.03, 0.7));
+      if (hit > 0) tangent = lerp(tangent, (size * 1.9 * clamp(this.zoom, 0.4, 5)) / Math.max(1e-6, far), hit);
     }
     if (this.mode === 'core') site.clampCameraAboveGround(cam.position);
     cam.up.copy(up);

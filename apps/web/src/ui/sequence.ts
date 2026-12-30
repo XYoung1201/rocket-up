@@ -7,6 +7,7 @@ import { store } from '../net';
 import { h, fmtMet } from './dom';
 import { icon } from './icons';
 import { speeds, speedLimit } from './status';
+import { WarpDriver } from './warpDriver';
 
 /** 快进后留给观看者的提前量 s */
 const LEAD = 5;
@@ -22,8 +23,7 @@ export class SequenceBar {
   private nodes: HTMLButtonElement[] = [];
   private sig = '';
   private goal: number | null = null;
-  private asked = 0;
-  private askedAt = 0;
+  private driver = new WarpDriver(store);
 
   constructor(
     private view: (who: SequenceStep['who']) => void,
@@ -57,21 +57,13 @@ export class SequenceBar {
     if (step.t - tm.t <= LEAD + 1) return;
     this.goal = step.t - LEAD;
     this.arrive = step.who;
-    this.asked = 0;
-    if (!store.running) store.control('resume');
+    this.driver.begin();
     this.say(`快进到「${step.label}」前 ${LEAD} 秒`);
   }
 
   private stop() {
     this.goal = null;
-    this.set(1);
-  }
-
-  private set(v: number) {
-    if (v === this.asked) return;
-    this.asked = v;
-    this.askedAt = performance.now();
-    store.control('warp', v);
+    this.driver.set(1);
   }
 
   private drive(tm: Telemetry) {
@@ -82,13 +74,15 @@ export class SequenceBar {
       if (left <= 0 && this.arrive === 'core') this.view('core');
       return this.stop();
     }
-    // 快进途中手动调了倍率或暂停，就把控制权还给使用者。
-    if (this.asked && performance.now() - this.askedAt > 700 && (store.warp !== this.asked || !store.running)) {
+    // 使用者手动调了倍率就保留其选择。暂停时退出快进并恢复 1×，避免继续后仍是高倍率。
+    const taken = this.driver.poll();
+    if (taken === 'warp') {
       this.goal = null;
       return;
     }
+    if (taken === 'pause') return this.stop();
     const limit = speedLimit(tm);
-    this.set([...speeds].reverse().find((v) => v <= limit && (v === 1 || v * 0.7 <= left)) ?? 1);
+    this.driver.set([...speeds].reverse().find((v) => v <= limit && (v === 1 || v * (0.7 + this.driver.delay) <= left)) ?? 1);
   }
 
   private build() {
