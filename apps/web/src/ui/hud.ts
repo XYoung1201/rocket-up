@@ -273,7 +273,7 @@ function tabLunar(): Tab {
       kv.set('dv', f(L.dvUsed, 0));
       kv.set('sun', f(L.sunEl, 1));
       kv.set('ll', `${f(Math.abs(L.lat), 3)}°${L.lat >= 0 ? 'N' : 'S'}  ${f(Math.abs(L.lon), 3)}°${L.lon >= 0 ? 'E' : 'W'}`);
-      thr.set(L.throttle, `推力 ${f(L.throttle * 100, 0)}%`, `登月舱推进剂 ${f(L.prop, 0)} kg`);
+      thr.set(L.throttle, `推力 ${f(L.throttle * 100, 0)}%`, `${L.body === 'moon' ? '登月舱' : '着陆舱'}推进剂 ${f(L.prop, 0)} kg`);
     },
   };
 }

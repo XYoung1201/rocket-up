@@ -103,7 +103,9 @@ const EVENTS: Record<string, string> = {
   'ly-lift': '月面起飞',
   'ly-ascent-done': '重返环月轨道',
 };
-export const shipEvent = (e: SimEvent) => EVENTS[e.key];
+/** 事件本身不带天体，着陆与起飞的称呼从正文取 */
+export const shipEvent = (e: SimEvent) => (e.text.startsWith('着陆舱') ? { 'ly-landed': '着陆舱着陆', 'ly-lift': '着陆舱起飞' }[e.key] : undefined) ?? EVENTS[e.key];
+export const cabinName = (body?: LandingBody) => (!body || body === 'moon' ? '登月舱' : '着陆舱');
 
 /** 下一个关键动作的剩余时间 s，未知时为 null */
 function ahead(tm: Telemetry): number | null {
@@ -320,7 +322,7 @@ export function shipPanel(leap: () => Leap) {
       { k: 'orbit', label: '环绕轨道', wide: true },
       { k: 'thr', label: '发动机推力', unit: '%' },
       { k: 'sun', label: '太阳高度角', unit: '°' },
-      { k: 'prop', label: '登月舱推进剂', unit: 'kg' },
+      { k: 'prop', label: cabinName(tm.lunar?.body) + '推进剂', unit: 'kg' },
       { k: 'stage', label: '推进舱推进剂', unit: 'kg' },
       { k: 'pos', label: '星下点', wide: true },
     ]);
