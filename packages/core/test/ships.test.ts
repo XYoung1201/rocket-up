@@ -127,6 +127,15 @@ describe('行星着陆', () => {
       l = sim.telemetry().lunar!;
       expect(l.lat).toBeCloseTo(site[0], 3);
       expect(l.lon).toBeCloseTo(site[1], 3);
+      // 两份存档都能在新的任务里接着飞
+      for (const [file, phase] of [[saved, 'ORBIT'], [land, 'LANDED']] as const) {
+        const next = new MissionSim(structuredClone(cfg));
+        expect(next.restoreOrbit(sanitizeOrbitState(JSON.parse(JSON.stringify(file)))!)).toBe(true);
+        next.advance(20);
+        const back = next.telemetry().lunar!;
+        expect([back.body, back.phase]).toEqual([body, phase]);
+        if (phase === 'LANDED') expect(back.lon).toBeCloseTo(site[1], 3);
+      }
       // 推进剂不够返回轨道时保持着陆，并说明原因
       sim.command({ cmd: 'lander', action: 'liftoff' });
       sim.advance(1);
