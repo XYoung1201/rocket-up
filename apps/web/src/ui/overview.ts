@@ -112,7 +112,7 @@ export class Overview {
     store.control('launch');
   }
   togglePlay() {
-    if (!store.connected || !store.tm || ['PRELAUNCH', 'FAILED'].includes(store.tm.phase)) return;
+    if (!store.connected || !store.tm || (!store.replay && ['PRELAUNCH', 'FAILED'].includes(store.tm.phase))) return;
     store.control(store.running ? 'pause' : 'resume');
   }
   /** 单步推进 1 秒并保持暂停。 */
@@ -182,6 +182,7 @@ export class Overview {
     const guided = !!tm.capsule || (!!tm.lunar && tm.lunar.phase !== 'ORBIT' && tm.lunar.phase !== 'APPROACH');
     $('satControls').hidden = !tm.sat || core;
     document.querySelectorAll<HTMLElement>('#satControls [data-panel]').forEach((b) => (b.hidden = b.dataset.panel === 'ship' ? !kind : guided || (!!tm.lunar && b.dataset.panel !== 'attitude')));
+    $('libraryBtn').hidden = tm.phase !== 'PRELAUNCH';
     const row = $('archiveRow');
     row.hidden = !(tm.sat ? !core : tm.phase === 'PRELAUNCH' && this.flights() > 0);
     text($('shipLabel'), kind === 'lanyue' ? '着陆与起飞' : '返回地球');
@@ -216,7 +217,7 @@ export class Overview {
     this.timing(tm);
     this.showSummary(tm);
     this.showSteps(tm, solid);
-    const stopped = !store.running && !ready && !broken;
+    const stopped = !store.running && !ready && (!broken || !!store.replay);
     const invalid = ready && !waiting && !possible;
     const issue = !store.connected || invalid || broken || tm.result.status === 'partial';
     const name = !store.connected
@@ -225,6 +226,8 @@ export class Overview {
         ? '计算弹道中'
         : invalid
           ? '需调整任务'
+          : store.replay
+            ? '回放 · ' + phaseName(tm, solid)
           : stopped
             ? '已暂停'
             : this.onCore() && tm.recovery?.active
@@ -239,20 +242,20 @@ export class Overview {
     notice.hidden = !info;
     notice.classList.toggle('calm', !!this.alert && info === this.alert && this.calm);
     text(notice, info);
-    this.launch.hidden = !ready && !count;
+    this.launch.hidden = (!ready && !count) || !!store.replay;
     this.launch.disabled = !store.connected || (ready && (!possible || waiting));
     this.launch.classList.toggle('go', ready);
     this.launch.classList.toggle('cancel', count);
     if (ready) action(this.launch, '开始倒计时', 'launch', '开始倒计时（L）', 'L');
     if (count) action(this.launch, '中止倒计时', 'stop', '中止倒计时并回到发射准备');
-    this.play.hidden = ready || broken;
+    this.play.hidden = ready || (broken && !store.replay);
     this.play.disabled = !store.connected;
     action(this.play, stopped ? '继续' : '暂停', stopped ? 'play' : 'pause', stopped ? '继续仿真（空格）' : '暂停仿真（空格）');
     $('btnStep').hidden = !stopped;
     this.reset.hidden = ready || count;
     this.reset.disabled = !store.connected;
-    $('actions').classList.toggle('counting', count);
-    $('actions').classList.toggle('airborne', !ready && !count);
+    $('actions').classList.toggle('counting', count && !store.replay);
+    $('actions').classList.toggle('airborne', (!ready && !count) || !!store.replay);
     document.body.dataset.phase = tm.phase;
     readings(tm, store.site.alt, this.onCore()).forEach(([label, v, u], i) => {
       const { key, value, unit } = this.readings[i];

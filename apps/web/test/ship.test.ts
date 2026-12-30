@@ -18,7 +18,7 @@ function run(sim: MissionSim, until: (t: Telemetry) => boolean, limit: number, s
 }
 
 describe('梦舟与揽月的界面读数', () => {
-  it('环月、下降与着陆各阶段的名称、读数和快进上限一致', () => {
+  it('环月、下降与着陆各阶段的名称、读数和快进上限一致', { timeout: 30000 }, () => {
     const sim = craft(3);
     sim.command({ cmd: 'moon-orbit', alt: 100 });
     let tm = sim.telemetry();

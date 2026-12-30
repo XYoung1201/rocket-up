@@ -12,6 +12,7 @@ import { Chart } from './chart';
 import { CLIMATE_NAMES, type ClimateMode } from './climate';
 import { COMP_COLORS } from './colors';
 import { Archive, archivePanel } from './archive';
+import { reportPanel } from './report';
 import { Leap, moonStart, shipKind, shipPanel } from './ship';
 
 interface Panel {
@@ -46,6 +47,7 @@ export class Flyout {
       ship: shipPanel(() => this.leap),
       archive: archivePanel(() => this.archive, () => this.close()),
       view: viewPanel(world),
+      report: reportPanel(world, () => this.close()),
     };
     this.entries.forEach((b) =>
       b.addEventListener('click', () => {
@@ -189,6 +191,7 @@ function missionPanel(): Panel {
       },
     );
     presets.querySelectorAll('button').forEach((b) => (b.disabled = locked));
+    if (!locked) presets.append(h('button', { class: 'chip more', text: '打开任务库', onclick: () => document.getElementById('libraryBtn')!.click() }));
     const status = h('div', { class: 'note', text: hasSaved() ? '本机已有存档，下次打开自动恢复。' : '保存后，下次打开自动恢复这套配置。' });
     const archive = h(
       'div',
@@ -1591,7 +1594,10 @@ function viewPanel(world: World): Panel {
         ['发动机、远景', '5  /  6'],
         ['太阳系', '7'],
         ['芯一级、着陆场', '8  /  9'],
-        ['隐藏或恢复界面', 'H'],
+        ['直播画面 / 纯净画面 / 恢复', 'H'],
+        ['回放本次飞行', 'R'],
+        ['回放时后退 / 前进 5 秒', '←  /  →'],
+        ['任务库', 'T'],
         ['切换全屏', 'F'],
         ['返回', 'Esc'],
         ['打开本页', '?'],

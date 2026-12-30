@@ -141,13 +141,16 @@ vec3 surface(vec3 n,vec3 d,float dist,float sunHeight) {
   vec3 night = vec3(.0013,.0024,.0066) + terrain*.042 +
     vec3(1.,.59,.243) * max(0.,lights.r-.006) * (1.6+closeup*1.2);
   night=mix(night,vec3(.007,.013,.028),cloud*.7);
-  vec3 twilightTint=mix(vec3(1.75,.59,.26),vec3(1.,1.,1.),smoothstep(-.04,.19,ndl));
+  vec3 twilightTint=mix(vec3(1.36,.72,.45),vec3(1.,1.,1.),smoothstep(-.04,.17,ndl));
   vec3 col=mix(night,reflected*L*twilightTint,day);
   float path=pow(1.-facing,2.3);
   vec3 air=vec3(.023,.096,.257)*path*day;
   col+=air+vec3(.008,.025,.058)*L*day;
   // 向地平线逐渐增加光学厚度，近地视角的远方被薄霾遮挡。
-  col=mix(col,limb(0.,ndl),fres*.84);
+  // 远观整颗行星时，晨昏线外缘的红色按高度减淡
+  vec3 edge=limb(0.,ndl);
+  edge=mix(edge,vec3(dot(edge,vec3(.3,.5,.2)))*vec3(1.12,.95,.88),.72*smoothstep(600.,5000.,altitude));
+  col=mix(col,edge,fres*.84);
   float fog=(1.-exp(-dist*.025))*(1.-smoothstep(0.,24.,altitude));
   float glow=smoothstep(-.185,.14,sunHeight);
   return mix(col*(1.-.5*storm.w),overcast(mix(vec3(.006,.012,.035),vec3(.489,.715,.92),glow),glow),fog);

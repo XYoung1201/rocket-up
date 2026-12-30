@@ -164,7 +164,7 @@ export function bar(cls = '') {
   };
 }
 
-export const f = (v: number, d = 1) => (isFinite(v) ? v.toFixed(d) : '—');
+export const f = (v: number, d = 1) => (isFinite(v) ? (Math.abs(v) < 0.5 * 10 ** -d ? 0 : v).toFixed(d) : '—');
 export function fmtMet(t: number) {
   const s = t < 0 ? '-' : '+';
   // 倒计时向上取整，起飞后向下取整，避免先于真实状态显示 T0 或下一秒。

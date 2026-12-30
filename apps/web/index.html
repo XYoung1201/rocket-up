@@ -14,6 +14,8 @@
   <body>
     <canvas id="gl" aria-label="三维发射场与航天器"></canvas>
     <div id="labels" aria-hidden="true"></div>
+    <div id="live" aria-hidden="true"></div>
+    <div id="caption" aria-hidden="true" hidden></div>
     <div id="xferStrip" class="xfer-strip" role="status" hidden></div>
     <aside id="rail" aria-label="任务控制">
       <header class="brand">
@@ -46,6 +48,7 @@
         <section class="summary">
           <div class="section-title">
             <h2 id="summaryTitle">任务概览</h2>
+            <button id="libraryBtn" class="text-button" title="任务库（T）" hidden><i data-icon="library"></i>任务库</button>
             <button id="archiveRow" data-panel="archive" class="text-button" title="飞行存档" hidden><i data-icon="save"></i>存档</button>
             <button data-panel="mission" class="text-button"><i data-icon="edit"></i><span id="editLabel">设置</span></button>
           </div>
@@ -60,6 +63,10 @@
         <section class="sequence">
           <div class="section-title">
             <h2 id="sequenceTitle">发射程序</h2>
+            <span id="flightTools" class="title-tools" hidden>
+              <button id="replayBtn" class="text-button" title="回放本次飞行（R）"><i data-icon="replay"></i>回放</button>
+              <button data-panel="report" class="text-button" title="任务报告"><i data-icon="report"></i>报告</button>
+            </span>
             <button id="skip" class="text-button" hidden>跳至 T−10 秒<i data-icon="skip"></i></button>
           </div>
           <ol id="sequenceList"></ol>
@@ -112,11 +119,11 @@
           <button id="btnShare" class="icon" title="复制分享链接" aria-label="复制分享链接" data-icon="share"></button>
           <button id="btnSound" class="icon" title="声音（M）" aria-label="声音开关" data-icon="sound"></button>
           <button data-panel="view" class="icon" title="显示与环境设置" aria-label="显示与环境设置" data-icon="settings"></button>
-          <button id="btnHide" class="icon" title="隐藏界面，轻触画面恢复（H）" aria-label="隐藏界面" data-icon="hide"></button>
+          <button id="btnHide" class="icon" title="直播画面，再按 H 为纯净画面（H）" aria-label="直播画面" data-icon="hide"></button>
           <button id="btnFull" class="icon" title="全屏（F）" aria-label="全屏" data-icon="full"></button>
         </nav>
       </header>
-      <div id="stage"><div id="pilotBar" role="status" hidden></div><div id="seqBar" role="group" aria-label="动作时序链" hidden></div></div>
+      <div id="stage"><div id="pilotBar" role="status" hidden></div><div id="seqBar" role="group" aria-label="动作时序链" hidden></div><div id="replayBar" role="group" aria-label="飞行回放" hidden></div><aside id="reportCard" aria-label="任务结果" hidden></aside></div>
       <section id="dock" aria-label="飞行数据">
         <div id="instruments">
           <dl id="metrics"></dl>
@@ -162,6 +169,7 @@
         ><button value="reset" class="btn">复位任务</button>
       </form>
     </dialog>
+    <dialog id="library" aria-labelledby="libTitle"></dialog>
     <div id="boot">
       <img src="/logo.png" alt="" width="108" height="108" />
       <h1>ROCKET <em>UP</em></h1>

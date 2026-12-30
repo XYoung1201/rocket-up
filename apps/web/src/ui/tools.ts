@@ -145,6 +145,20 @@ export function bootConfig(): string {
   return '';
 }
 
+export function savePng(c: HTMLCanvasElement, kind = ''): Promise<string> {
+  return new Promise((resolve) =>
+    c.toBlob((blob) => {
+      if (!blob) return resolve('导出失败');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `rocket-up-${kind ? kind + '-' : ''}${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      resolve(kind ? '海报已导出 PNG' : '截图已导出 PNG');
+    }, 'image/png'),
+  );
+}
+
 /** 截取下一帧三维画面，叠加任务信息水印后导出 PNG。 */
 export function screenshot(world: World): Promise<string> {
   return new Promise((resolve) => {
@@ -178,15 +192,7 @@ export function screenshot(world: World): Promise<string> {
       g.fillText(lines[1], pad, c.height - pad - 28 * k);
       g.fillStyle = '#9fb3c8';
       g.fillText(lines[2], pad, c.height - pad - 4 * k);
-      c.toBlob((blob) => {
-        if (!blob) return resolve('截图失败');
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `rocket-up-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.png`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-        resolve('截图已导出 PNG');
-      }, 'image/png');
+      savePng(c).then(resolve);
     };
   });
 }

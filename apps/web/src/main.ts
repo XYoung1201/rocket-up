@@ -13,6 +13,10 @@ import { Pilot } from './ui/pilot';
 import { Leap, shipName, shipStrip } from './ui/ship';
 import { Ending } from './ui/ending';
 import { Director } from './ui/director';
+import { ReplayBar } from './ui/replayBar';
+import { LiveView } from './ui/live';
+import { ReportCard } from './ui/report';
+import { Library } from './ui/library';
 import { deck } from './ui/audio';
 import { bootConfig, copyShareLink, screenshot } from './ui/tools';
 
@@ -41,6 +45,14 @@ const sequence = new SequenceBar(
   },
   (m) => overview.notify(m, true),
 );
+const replayBar = new ReplayBar();
+const live = new LiveView();
+const reportCard = new ReportCard(() => panel.open('report'));
+const library = new Library();
+library.onPick = (name, direct) => {
+  closeTools();
+  overview.notify(direct ? `已开始「${name}」` : `已载入「${name}」，弹道算好后即可发射`, true);
+};
 const pilot = new Pilot((m) => overview.notify(m, true));
 const compact = matchMedia('(max-width: 759px), (max-height: 539px)');
 const cameraButtons = document.querySelectorAll<HTMLButtonElement>('#cameras [data-cam]');
@@ -66,12 +78,14 @@ function closeTools() {
   panel.close();
   toggleBrief(false);
 }
-function setClean(on: boolean) {
+/** 直播画面保留关键数据，纯净画面只留三维场景 */
+function setClean(on: false | 'live' | 'pure') {
   if (on) {
     closeTools();
     data.show('');
   }
-  body.classList.toggle('ui-hidden', on);
+  body.classList.toggle('ui-hidden', !!on);
+  body.classList.toggle('live', on === 'live');
 }
 function choose(mode: CamMode) {
   const btn = document.querySelector<HTMLButtonElement>('[data-cam="' + mode + '"]');
@@ -166,7 +180,35 @@ compact.addEventListener('change', () => {
   toggleBrief(false);
   placeSkip();
 });
-$('btnHide').addEventListener('click', () => setClean(true));
+$('btnHide').addEventListener('click', () => setClean('live'));
+$('libraryBtn').addEventListener('click', () => library.open());
+/** 回放倒回到拍摄对象出现之前时，换到当时有内容的机位 */
+let replayT = Infinity;
+function replayView() {
+  const tm = store.replay ? store.tm : null;
+  if (!tm) {
+    replayT = Infinity;
+    return;
+  }
+  const gone = ((world.mode === 'core' || world.mode === 'landing') && !tm.recovery?.active) || (world.mode === 'sat' && !tm.sat);
+  if (tm.t < replayT && gone) {
+    world.setMode(tm.t < 12 ? 'pad' : 'chase');
+    updateCameras();
+  }
+  replayT = tm.t;
+}
+function toggleReplay() {
+  if (store.replay) return store.stopReplay();
+  if (!store.startReplay()) return overview.notify('起飞后才有可以回放的内容', true);
+  closeTools();
+  data.show('');
+}
+$('replayBtn').addEventListener('click', toggleReplay);
+store.on('replay', () => {
+  director.reset();
+  if (!store.replay && store.tm?.sat && (world.mode === 'pad' || world.mode === 'chase')) world.setMode('sat');
+  updateCameras();
+});
 const shoot = () => void screenshot(world).then((m) => overview.notify(m, true));
 $('btnShot').addEventListener('click', shoot);
 $('btnShare').addEventListener('click', () => void copyShareLink().then((m) => overview.notify(m, true)));
@@ -225,7 +267,7 @@ addEventListener('click', (e) => {
   if (e.detail > 0 && document.activeElement instanceof HTMLButtonElement) document.activeElement.blur();
 });
 addEventListener('keydown', (e) => {
-  if ($<HTMLDialogElement>('confirmReset').open || $<HTMLDialogElement>('endModal').open || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (library.isOpen || $<HTMLDialogElement>('confirmReset').open || $<HTMLDialogElement>('endModal').open || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
   const focus = e.target as HTMLElement;
   // 编辑文字、数字和日期时保留原生输入。显示开关和滑杆不应吞掉机位快捷键。
   const control = focus.matches('input[type=checkbox],input[type=radio],input[type=range]');
@@ -253,8 +295,19 @@ addEventListener('keydown', (e) => {
       shoot();
       break;
     case 'j':
+      if (store.replay) break;
       if (panel.leap.active || Leap.can(store.tm)) panel.leap.toggle();
       else sequence.next();
+      break;
+    case 'r':
+      toggleReplay();
+      break;
+    case 't':
+      library.open();
+      break;
+    case 'arrowleft':
+    case 'arrowright':
+      if (store.replay) replayBar.nudge(e.key === 'ArrowLeft' ? -5 : 5);
       break;
     case 'n':
       overview.stepOnce();
@@ -270,7 +323,7 @@ addEventListener('keydown', (e) => {
       panel.open('view');
       break;
     case 'h':
-      setClean(!body.classList.contains('ui-hidden'));
+      setClean(!body.classList.contains('ui-hidden') ? 'live' : body.classList.contains('live') ? 'pure' : false);
       break;
     case 'f':
       void toggleFull();
@@ -281,6 +334,7 @@ addEventListener('keydown', (e) => {
     case 'escape':
       if (body.classList.contains('ui-hidden')) setClean(false);
       else if (panel.cur) panel.close();
+      else if (store.replay) store.stopReplay();
       else if (body.classList.contains('brief-open')) toggleBrief(false);
       else data.show('');
       break;
@@ -381,6 +435,8 @@ function loop(now: number) {
   requestAnimationFrame(loop);
   const dt = Math.min(0.1, (now - lastT) / 1000);
   lastT = now;
+  store.advanceReplay(dt);
+  replayView();
   const tm = store.tm;
   if (tm) syncPhase(tm);
   world.frame(dt);
@@ -389,17 +445,24 @@ function loop(now: number) {
   if (now - lastSlow >= 80) {
     lastSlow = now;
     overview.update(tm);
-    pilot.update(tm);
-    ending.update(tm);
+    live.update(tm, overview.onCore());
+    $('flightTools').hidden = tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN' || tm.t < 10;
+    if (store.replay) replayBar.update();
+    else {
+      pilot.update(tm);
+      ending.update(tm);
+      if (panel.cur !== 'report') reportCard.update(tm);
+      else $('reportCard').hidden = true;
+      panel.archive.update(tm);
+      panel.leap.update(tm);
+    }
     xferStrip(tm);
     deck.update(tm, world.mode);
     deck.climate(world.rainLevel, world.windLevel);
     updateCameras();
     // 暂停或正在操作面板时不轮换镜头
     director.update(tm, store.running && !panel.cur ? 0.08 : 0);
-    panel.archive.update(tm);
     sequence.update(tm);
-    panel.leap.update(tm);
     panel.tick(tm);
     data.draw(tm);
   }

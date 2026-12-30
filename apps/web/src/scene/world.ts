@@ -248,6 +248,26 @@ export class World extends FlightCamera {
     this.resetCamera();
   }
 
+  private shape = '';
+  private rewind() {
+    const { mode } = this;
+    this.rebuild();
+    this.setMode(mode);
+  }
+  /** 时间倒退后，按记录重画这一刻之前的航迹 */
+  private retrace(frames: Telemetry[], t: number) {
+    this.ascentTrail.geometry.reset();
+    this.coreTrail.geometry.reset();
+    this.orbitTrail.geometry.reset();
+    for (const x of frames) {
+      if (x.t >= t) break;
+      if (x.phase === 'COUNTDOWN') continue;
+      if (x.rocket && !x.sat) this.ascentTrail.geometry.append(ecefScene(eciToEcef(x.rocket.r, x.gmst)));
+      if (x.recovery?.active && !x.recovery.landed) this.coreTrail.geometry.append(ecefScene(eciToEcef(x.recovery.r, x.gmst)));
+      if (x.sat) this.orbitTrail.geometry.append(eciDir(x.lunar ? x.lunar.r : x.sat.r).multiplyScalar(KM));
+    }
+  }
+
   /** 下一帧绘制完成后回调一次，用于截图。 */
   capture: ((canvas: HTMLCanvasElement) => void) | null = null;
 
@@ -259,6 +279,11 @@ export class World extends FlightCamera {
     const t = THREE.MathUtils.lerp(a.t, b.t, f);
     const gmst = a.gmst + wrapDiff(b.gmst - a.gmst) * f;
     const delta = this.previousTime === null ? -1 : t - this.previousTime;
+    // 回放往回拖时，已分离的部件要装回去。
+    const shape = [!!tm.sat, !!tm.capsule, tm.capsule?.phase === 'LANDED', !!tm.lunar?.separated, tm.lunar?.phase === 'LANDED', !!tm.recovery?.active, !!tm.recovery?.landed, !!tm.breakup, !!tm.sat?.reentry?.wings].join();
+    if (this.previousTime !== null && delta < 0 && shape !== this.shape) this.rewind();
+    this.shape = shape;
+    if (store.replay && delta < 0) this.retrace(store.replay.frames, t);
     this.previousTime = t;
     if (tm.phase === 'PRELAUNCH' && store.running) this.idle += dtReal;
     let R =

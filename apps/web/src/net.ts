@@ -1,6 +1,7 @@
 /** WebSocket 客户端 + 遥测插值缓冲 + 共享状态 */
 import type { Telemetry, SimEvent, MissionConfig, VehicleGeometry, AscentPlan, Vec3, Quat } from '@rocket-up/core';
 import { qSlerp } from '@rocket-up/core';
+import { Player, Recorder } from './replay';
 
 export interface Catalog {
   launchers: { id: string; name: string }[];
@@ -125,14 +126,94 @@ export class Store {
     this.emit('link');
   }
 
+  /** 本次飞行留下的遥测，供回放和任务报告使用 */
+  record = new Recorder();
+  /** 正在回放时为播放器，画面和仪表改读它的遥测 */
+  replay: Player | null = null;
+  private held: { tm: Telemetry; events: SimEvent[]; running: boolean; warp: number; effWarp: number; orbit: Vec3[]; ground: number[][]; queue: any[] } | null = null;
+
+  startReplay(at?: number) {
+    const frames = this.record.frames;
+    if (this.replay || frames.length < 12 || !this.tm) return false;
+    this.held = { tm: this.tm, events: this.events, running: this.running, warp: this.warp, effWarp: this.effWarp, orbit: this.orbitPath, ground: this.groundFuture, queue: [] };
+    this.control('pause');
+    this.replay = new Player([...frames]);
+    this.orbitPath = [];
+    this.groundFuture = [];
+    this.emit('paths');
+    if (at !== undefined) this.replay.seek(at);
+    this.syncReplay();
+    this.emit('replay');
+    return true;
+  }
+  /** 退出回放，仿真停在离开时的状态。resume 为 true 时按原先的运行状态继续。 */
+  stopReplay(resume = true) {
+    const h = this.held;
+    if (!this.replay || !h) return;
+    this.replay = null;
+    this.held = null;
+    this.frames = [];
+    Object.assign(this, { tm: h.tm, events: h.events, warp: h.warp, effWarp: h.effWarp, orbitPath: h.orbit, groundFuture: h.ground });
+    for (const m of h.queue) this.onMsg(m);
+    if (!this.frames.length) this.frames = [{ recv: performance.now(), tm: this.tm! }];
+    this.emit('paths');
+    if (resume && h.running && this.tm!.phase !== 'FAILED') this.control('resume');
+    this.emit('replay');
+  }
+  /** 完整的事件记录，回放期间不受播放进度影响 */
+  recorded() {
+    return this.held?.events ?? this.events;
+  }
+  /** 仿真的最新状态，回放期间不受播放进度影响 */
+  latest() {
+    return this.held?.tm ?? this.tm;
+  }
+  advanceReplay(dt: number) {
+    if (!this.replay) return;
+    this.replay.advance(dt);
+    this.syncReplay();
+  }
+  private syncReplay() {
+    const p = this.replay!;
+    const { a, b, f } = p.sample();
+    this.tm = f < 1 ? a : b;
+    this.running = p.playing;
+    this.warp = this.effWarp = p.rate;
+    const all = this.held!.events;
+    let n = all.length;
+    while (n > 0 && all[n - 1].t > p.t) n--;
+    if (this.events.length !== n) this.events = all.slice(0, n);
+  }
+  /** 回放期间的播放控制，指令不会送到仿真 */
+  private steer(action: string, value = 0) {
+    const p = this.replay!;
+    if (action === 'pause') p.playing = false;
+    else if (action === 'resume') {
+      if (p.done) p.seek(p.start);
+      p.playing = true;
+    } else if (action === 'warp') p.rate = Math.min(100, Math.max(0.1, value));
+    else if (action === 'step') p.seek(p.t + value);
+    this.syncReplay();
+    this.emit('clock');
+  }
+
   send(obj: unknown) {
     if (this.worker) this.worker.postMessage(obj);
     else if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
   }
   control(action: string, value?: number) {
+    if (this.replay) {
+      if (action !== 'reset') return this.steer(action, value);
+      this.stopReplay(false);
+    }
     this.send({ type: 'control', action, value });
   }
   command(command: unknown) {
+    if (this.replay) {
+      this.lastError = '回放中不能操作飞行器，请先退出回放。';
+      this.emit('error');
+      return;
+    }
     this.send({ type: 'command', command });
   }
   configure(config: unknown) {
@@ -143,6 +224,11 @@ export class Store {
   }
 
   private resetLocal() {
+    this.record.clear();
+    if (this.replay) {
+      this.replay = this.held = null;
+      this.emit('replay');
+    }
     this.frames = [];
     this.tm = null;
     this.events = [];
@@ -158,6 +244,15 @@ export class Store {
   }
 
   private onMsg(m: any) {
+    if (this.held && (m.type === 'tm' || m.type === 'paths' || m.type === 'clock')) {
+      // 仿真已暂停，只留最后一帧和带事件的帧，退出回放时补上。
+      if (m.type === 'tm') {
+        const q = this.held.queue;
+        if (q.length && !q[q.length - 1].events?.length) q.pop();
+        q.push(m);
+      }
+      return;
+    }
     switch (m.type) {
       case 'hello':
         if (this.pending) {
@@ -247,6 +342,7 @@ export class Store {
           this.emit('events');
         }
         this.sample(tm);
+        this.record.push(tm);
         this.emit('tm');
         break;
       }
@@ -297,6 +393,7 @@ export class Store {
    * 保证 30 Hz 遥测在 60+ fps 下平滑。
    */
   interp(now: number): { a: Telemetry; b: Telemetry; f: number } | null {
+    if (this.replay) return this.replay.sample();
     const fr = this.frames;
     if (!fr.length) return null;
     if (fr.length === 1) return { a: fr[0].tm, b: fr[0].tm, f: 0 };

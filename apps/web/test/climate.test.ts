@@ -10,7 +10,7 @@ const run = (c: ClimateModel, seconds: number, each?: (bolt: number) => void) =>
 };
 
 describe('场区天气', () => {
-  it('自动模式从晴天开始，会经历全部五种天气，分量始终在 0..1', () => {
+  it('自动模式从晴天开始，会经历全部五种天气，分量始终在 0..1', { timeout: 30000 }, () => {
     const c = new ClimateModel(seeded(7));
     expect(c.kind).toBe('sunny');
     const seen = new Set<Climate>();

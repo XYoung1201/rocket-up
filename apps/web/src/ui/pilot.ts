@@ -29,9 +29,10 @@ export class Pilot {
     });
   }
   get on() {
-    return this.intent ?? !!store.tm?.pilot?.on;
+    return !store.replay && (this.intent ?? !!store.tm?.pilot?.on);
   }
   available(tm = store.tm) {
+    if (store.replay) return false;
     return !!tm && (tm.phase === 'ASCENT' || tm.phase === 'COAST' || tm.phase === 'ORBIT') && (!!tm.sat || !!tm.rocket);
   }
   toggle() {

@@ -79,7 +79,7 @@ export class Archive {
     if (tm.sat && performance.now() - this.lastAuto > AUTO_PERIOD) this.auto();
   }
   private auto() {
-    if (!store.tm?.sat) return;
+    if (!store.tm?.sat || store.replay) return;
     this.lastAuto = performance.now();
     store.send({ type: 'save', key: AUTO });
   }

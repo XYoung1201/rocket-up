@@ -110,6 +110,10 @@ export class SequenceBar {
   }
 
   update(tm: Telemetry) {
+    if (store.replay) {
+      this.root.hidden = true;
+      return;
+    }
     this.drive(tm);
     const steps = store.plan?.success ? (store.plan.sequence ?? []) : [];
     const sig = steps.map((s) => s.key + s.t.toFixed(1)).join('|');

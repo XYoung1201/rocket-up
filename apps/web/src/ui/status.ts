@@ -54,6 +54,11 @@ const coreLabels: Record<string, string> = {
   'rec-land': '平稳着陆',
   'rec-fail': '回收失败',
 };
+const NAMES: Record<string, string> = { ...labels, ...coreLabels, ignite: '主发动机点火', burn2: '二次点火', seco2: '二次关机', parking: '进入停泊轨道', tcm: '中途修正', lunar: '抵达月球', escape: '飞离地球', ign: '轨道机动点火', cut: '轨道机动完成', reentry: '进入稠密大气' };
+/** 事件对应的动作名称，不属于关键动作时为空 */
+export function eventName(e: SimEvent): string {
+  return NAMES[e.key] ?? shipEvent(e) ?? (/^meco\d+$/.test(e.key) ? '主发动机关机' : /^sep\d+$/.test(e.key) ? '级间分离' : /^ign\d+$/.test(e.key) ? '上面级点火' : '');
+}
 /** core 为 true 时只列芯一级的回收动作，与芯一级、着陆场机位配套。 */
 export function flightSteps(events: SimEvent[], satellite: boolean, core = false): Milestone[] {
   const found: Milestone[] = [];

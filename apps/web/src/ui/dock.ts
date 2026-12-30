@@ -5,6 +5,7 @@ import { Chart, type Series } from './chart';
 import { TelemetryCard } from './hud';
 import { h, fmtMet, select } from './dom';
 import { icon } from './icons';
+import { eventName } from './status';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 type Group = 'ascent' | 'orbit' | 'core';
@@ -142,6 +143,13 @@ export class Instruments {
         this.refreshSelect();
       }
     });
+    // 回放上升段时看上升段的曲线，退出后回到原来的分组
+    let before: Group | null = null;
+    store.on('replay', () => {
+      if (store.replay) before = this.group;
+      this.group = store.replay && this.group === 'orbit' ? 'ascent' : (before ?? this.group);
+      this.refreshSelect();
+    });
     this.show('');
   }
 
@@ -219,6 +227,8 @@ export class Instruments {
         series = series.map((s) =>
           s.dashed ? s : { ...s, data: s.data.filter((p) => (this.group === 'ascent' ? p[0] <= split : p[0] >= split)) },
         );
+      this.chart.marks = store.recorded().filter((e) => (this.group === 'core' ? e.key.startsWith('rec') : !e.key.startsWith('rec')) && eventName(e)).map((e) => ({ t: e.t, name: eventName(e) }));
+      this.chart.cursor = store.replay ? tm.t : null;
       this.chart.draw(series);
     }
   }

@@ -12,6 +12,10 @@ export class Chart {
   private ctx: CanvasRenderingContext2D;
   private hoverX: number | null = null;
   private series: Series[] = [];
+  /** 关键动作的时刻与名称 */
+  marks: { t: number; name: string }[] = [];
+  /** 回放位置，未回放时为 null */
+  cursor: number | null = null;
   constructor(private cv: HTMLCanvasElement) {
     this.ctx = cv.getContext('2d')!;
     const move = (e: PointerEvent) => {
@@ -134,6 +138,34 @@ export class Chart {
       c.fillText(fmtT(minT + ((maxT - minT) * i) / cols, (maxT - minT) / cols < 1), x, top + ph + 15);
     }
     c.stroke();
+    // 动作刻度：空间不足时只留竖线，靠近指针的仍显示名称
+    c.font = '11px "PingFang SC", "Microsoft YaHei UI", sans-serif';
+    let free = -Infinity;
+    for (const m of this.marks) {
+      if (m.t < minT || m.t > maxT) continue;
+      const x = Math.round(tx(m.t)) + 0.5;
+      c.strokeStyle = '#5f7895';
+      c.globalAlpha = 0.6;
+      c.setLineDash([2, 4]);
+      c.beginPath();
+      c.moveTo(x, top);
+      c.lineTo(x, top + ph);
+      c.stroke();
+      c.globalAlpha = 1;
+      const tw = c.measureText(m.name).width;
+      if (ph > 90 && x > free && x + tw + 6 < left + pw) {
+        c.fillStyle = '#93a9c3';
+        c.textAlign = 'left';
+        c.fillText(m.name, x + 4, top + ph - 9);
+        free = x + tw + 12;
+      }
+    }
+    c.setLineDash([]);
+    if (this.cursor !== null && this.cursor >= minT && this.cursor <= maxT) {
+      const x = tx(this.cursor);
+      c.fillStyle = '#f3ba39';
+      c.fillRect(x - 0.75, top, 1.5, ph);
+    }
     for (const s of [...series].sort((a, b) => Number(!!b.dashed) - Number(!!a.dashed))) {
       const a = s.axis ?? 0;
       c.lineJoin = 'round';
@@ -164,6 +196,7 @@ export class Chart {
     }
     c.globalAlpha = 1;
     c.setLineDash([]);
+    c.font = numFont;
     if (this.hoverX === null || this.hoverX < left || this.hoverX > left + pw) return;
     const t = minT + ((this.hoverX - left) / pw) * (maxT - minT);
     c.strokeStyle = '#96b2cb';
@@ -172,7 +205,8 @@ export class Chart {
     c.moveTo(this.hoverX, top);
     c.lineTo(this.hoverX, top + ph);
     c.stroke();
-    const lines = ['T+' + fmtT(t, true)];
+    const mark = this.marks.reduce<{ t: number; name: string } | null>((m, x) => (Math.abs(tx(x.t) - this.hoverX!) < 6 ? x : m), null);
+    const lines = ['T+' + fmtT(t, true) + (mark ? '  ' + mark.name : '')];
     for (const s of series) {
       const p = nearest(s.data, t);
       if (!p || !Number.isFinite(p[1])) continue;
