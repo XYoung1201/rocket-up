@@ -37,7 +37,7 @@ export class Flyout {
   archive: Archive;
   constructor(world: World) {
     this.archive = new Archive(world);
-    this.archive.onChange = () => this.cur === 'archive' && !this.body.contains(document.activeElement?.closest('input') ?? null) && this.refresh();
+    this.archive.onChange = () => this.cur === 'archive' && !this.body.querySelector('.asking') && !this.body.contains(document.activeElement?.closest('input') ?? null) && this.refresh();
     this.panels = {
       mission: missionPanel(),
       rocket: rocketPanel(),

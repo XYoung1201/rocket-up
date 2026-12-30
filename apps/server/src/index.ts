@@ -85,6 +85,8 @@ wss.on('connection', (ws) => {
     if (ws.readyState === 1) ws.send(JSON.stringify(msg));
   }, planAscentAsync);
   sessions.set(session.id, session);
+  // 没有监听时，畸形帧或超长消息引发的错误会让整个进程退出
+  ws.on('error', () => {});
   ws.on('message', (data) => {
     try {
       session.handle(JSON.parse(data.toString()) as ClientMsg);
