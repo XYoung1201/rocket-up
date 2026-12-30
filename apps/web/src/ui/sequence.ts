@@ -120,7 +120,7 @@ export class SequenceBar {
     }
     const end = steps.at(-1)?.t ?? -Infinity;
     // 跳过发射直接入轨时，上升段的动作不会发生。
-    if (this.skipped === null && tm.sat) this.skipped = store.events.some((e) => e.key === 'inject' || e.key === 'moon-orbit');
+    if (this.skipped === null && tm.sat) this.skipped = store.events.some((e) => e.key === 'inject' || e.key === 'moon-orbit' || e.key === 'restore');
     const show = !this.skipped && steps.length > 0 && tm.phase !== 'PRELAUNCH' && tm.phase !== 'FAILED' && tm.t > -10 && tm.t < end + 12;
     if (this.root.hidden === show) this.root.hidden = !show;
     if (!show) return;

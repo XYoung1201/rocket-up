@@ -46,6 +46,7 @@
         <section class="summary">
           <div class="section-title">
             <h2 id="summaryTitle">任务概览</h2>
+            <button id="archiveRow" data-panel="archive" class="text-button" title="飞行存档" hidden><i data-icon="save"></i>存档</button>
             <button data-panel="mission" class="text-button"><i data-icon="edit"></i><span id="editLabel">设置</span></button>
           </div>
           <div class="brief-spec">
@@ -95,7 +96,7 @@
           ><select id="cameraSelect" aria-label="机位"></select
         ></label>
         <nav id="cameras" aria-label="相机机位">
-          <i data-icon="camera" aria-hidden="true"></i>
+          <button id="autoCam" title="自动导播（0）" aria-label="自动导播" aria-pressed="false"><i data-icon="camera"></i><span>自动</span></button>
           <button data-cam="pad" title="发射台（1）" class="on">发射台</button>
           <button data-cam="chase" title="跟随航天器（2）">跟随</button>
           <button data-cam="engine" title="发动机特写（5）">发动机</button>

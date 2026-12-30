@@ -61,6 +61,8 @@ export class Store {
   private lastHistT = -1e9;
   private listeners = new Map<string, Set<Listener>>();
   lastError = '';
+  /** 最近一次存档回复 */
+  saved: { key?: string; state?: unknown; error?: string } | null = null;
 
   on(evt: string, fn: Listener) {
     if (!this.listeners.has(evt)) this.listeners.set(evt, new Set());
@@ -193,6 +195,10 @@ export class Store {
       case 'planning':
         this.planning = m.active;
         this.emit('plan');
+        break;
+      case 'saved':
+        this.saved = m;
+        this.emit('saved');
         break;
       case 'clock':
         this.running = m.running;

@@ -46,6 +46,10 @@ export class FlightCamera {
   private orbitStart = true;
   private coreBurn = 0;
   protected manual = false;
+  /** 用户拖动或缩放过当前机位 */
+  get dragged() {
+    return this.manual;
+  }
   private transfer: { t: number; offset: T.Vector3; dir: T.Vector3; distance: number } | null = null;
   private zoom = 1;
   private pan = 0;

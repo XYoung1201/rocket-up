@@ -5,6 +5,7 @@
 import { MissionSim } from './mission';
 import type { MissionConfig, Command, Telemetry } from './types';
 import type { AscentPlan } from './mission';
+import { sanitizeOrbitState } from './archive';
 import { defaultMissionConfig, TARGET_PRESETS } from './presets';
 import { LAUNCHER_PRESETS, LAUNCH_SITES, LIVERY_IDS, canRecover, sanitizeLauncher, type LiveryId, type RecoveryMode } from '../vehicle/launcher';
 import { SATELLITE_PRESETS } from '../vehicle/spacecraft';
@@ -19,6 +20,10 @@ export type Sender = (msg: unknown) => void;
 export type ClientMsg =
   | { type: 'configure'; config: ConfigPatch }
   | { type: 'control'; action: 'launch' | 'terminal' | 'pause' | 'resume' | 'reset' | 'warp' | 'step'; value?: number }
+  /** 导出在轨状态，回传 saved；key 原样带回 */
+  | { type: 'save'; key?: string }
+  /** 放弃当前任务，从存档继续 */
+  | { type: 'restore'; config: ConfigPatch; state: unknown }
   | { type: 'csv' }
   | { type: 'command'; command: Command }
   | { type: 'ping'; t: number };
@@ -218,6 +223,8 @@ export class Session {
             this.warp = 1;
             this.running = true;
             this.rebuild();
+            // 从存档进入时没有计算过弹道。
+            if (!this.plan && !this.planning) void this.replan();
             break;
           case 'warp':
             this.warp = Math.max(0.1, Math.min(10000, msg.value ?? 1));
@@ -237,6 +244,14 @@ export class Session {
         this.sim.command(msg.command);
         if (msg.command.cmd === 'env') this.cfg.env = { ...this.cfg.env, ...msg.command.env };
         break;
+      case 'save': {
+        const s = this.sim.saveOrbit();
+        this.send({ type: 'saved', key: msg.key, ...(typeof s === 'string' ? { error: s } : { state: s }) });
+        break;
+      }
+      case 'restore':
+        this.restore(msg.config, msg.state);
+        break;
       case 'csv':
         this.send({ type: 'csv', text: this.csv() });
         break;
@@ -244,6 +259,29 @@ export class Session {
         this.send({ type: 'pong', t: msg.t });
         break;
     }
+  }
+
+  private restore(config: ConfigPatch, raw: unknown) {
+    const state = sanitizeOrbitState(raw);
+    const before = structuredClone(this.cfg);
+    if (state && config && typeof config === 'object') this.apply(config);
+    const sim = state && new MissionSim(this.cfg);
+    if (!sim || !sim.restoreOrbit(state)) {
+      this.cfg = before;
+      this.sim.cfg = before;
+      this.send({ type: 'error', message: '存档内容已损坏，无法载入' });
+      return;
+    }
+    this.planSeq++; // 作废进行中的弹道计算
+    this.planning = false;
+    this.plan = null;
+    this.cfg.kickDeg = null;
+    this.warp = 1;
+    this.running = true;
+    this.rebuild();
+    this.sim = sim;
+    this.send({ type: 'planning', active: false });
+    this.send({ type: 'clock', running: true, warp: 1 });
   }
 
   /** 上升段 / 点火期间限制时间加速，保证积分步长与可视化连贯 */

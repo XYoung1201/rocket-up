@@ -7,6 +7,7 @@ import { G0, MU_EARTH, MU_MOON, R_MOON } from '../constants';
 import { DEG, type Quat, type Vec3, add, addScaled, angleBetween, clamp, cross, dot, norm, qConj, qFromBasis, qIntegrate, qMul, qRotate, scale, sub, unit } from '../math';
 import { moonPosition, sunPosition } from '../env/ephemeris';
 import { slew, type CapsuleEvent } from './capsule';
+import type { LunarSave } from './archive';
 import type { LunarPhase, LunarSnap } from './types';
 
 export const MOON_SPIN = 2.6616995e-6; // rad/s
@@ -105,6 +106,31 @@ export class LunarFlight {
     if (once && this.flags.has(key)) return;
     this.flags.add(key);
     this.emit({ key, level, text });
+  }
+
+  /** 仅在滑行、环月和着陆后可存档 */
+  save(): LunarSave | null {
+    if (this.phase !== 'APPROACH' && this.phase !== 'ORBIT' && this.phase !== 'LANDED') return null;
+    return {
+      phase: this.phase, r: this.r, v: this.v, separated: this.separated, prop: this.veh.prop, stageProp: this.veh.stageProp, legs: this.legs, dvUsed: this.dvUsed, touchdown: this.touchdown,
+      tDoi: Number.isFinite(this.tDoi) ? this.tDoi : null, fixed: this.fixed, landing: this.landing,
+    };
+  }
+
+  restore(s: LunarSave, q: Quat) {
+    this.phase = s.phase;
+    this.r = [...s.r];
+    this.v = [...s.v];
+    this.q = [...q];
+    this.separated = s.separated;
+    this.veh.prop = Math.min(this.veh.prop, s.prop);
+    this.veh.stageProp = s.separated ? 0 : Math.min(this.veh.stageProp, s.stageProp);
+    this.legs = s.legs;
+    this.dvUsed = s.dvUsed;
+    this.touchdown = s.touchdown;
+    this.tDoi = s.tDoi ?? Infinity;
+    this.fixed = s.fixed && { r: [...s.fixed.r], q: [...s.fixed.q] };
+    this.landing = s.landing && { ...s.landing };
   }
 
   /* ---------------- 指令 ---------------- */

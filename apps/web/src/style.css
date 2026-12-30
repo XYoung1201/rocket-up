@@ -2979,3 +2979,127 @@ dialog h2 {
     transition: none;
   }
 }
+
+/* 自动导播 */
+#cameras #autoCam {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+}
+#cameras #autoCam.on::after {
+  display: none;
+}
+#cameras #autoCam .glyph {
+  width: 20px;
+  height: 20px;
+}
+#pickCamera.auto [data-icon='camera'] {
+  color: var(--gold);
+}
+
+/* 飞行存档 */
+.save-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+}
+.save-row input {
+  min-width: 0;
+  height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: #0c1a2c;
+  color: #e2ebf6;
+}
+.save-row input::placeholder {
+  color: var(--muted2);
+}
+#archiveRow {
+  margin-left: auto;
+  margin-right: 16px;
+}
+.save-row .btn {
+  padding-inline: 20px;
+}
+.flights {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.flights li {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 10px 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.flights li:last-child {
+  border-bottom: 0;
+}
+.flights img,
+.no-thumb {
+  width: 112px;
+  height: 63px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #0a1524;
+}
+.flight-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.flight-text span {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.flight-text b,
+.flight-text input {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e2ebf6;
+}
+.flight-text input {
+  width: 100%;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+.flight-text input:hover,
+.flight-text input:focus {
+  border-bottom-color: var(--line2);
+}
+.flight-actions {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+}
+.flight-actions .btn {
+  height: 36px;
+  font-size: 13px;
+}
+.flight-actions .asking {
+  color: var(--gold);
+  border-color: var(--gold);
+}
+@media (max-width: 1149px) {
+  #cameras #autoCam span {
+    display: none;
+  }
+}
+@media (min-width: 760px) and (max-width: 1149px) {
+  #cameras:has([data-cam='core']:not([hidden])) {
+    gap: 10px;
+  }
+  #cameras:has([data-cam='core']:not([hidden])) #autoCam {
+    margin-right: 0;
+  }
+}

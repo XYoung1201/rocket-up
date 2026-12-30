@@ -59,6 +59,10 @@ export function flightSteps(events: SimEvent[], satellite: boolean, core = false
   const found: Milestone[] = [];
   for (let i = events.length - 1; i >= 0 && found.length < (satellite && !core ? 3 : 5); i--) {
     const e = events[i];
+    if (!core && e.key === 'restore') {
+      found.unshift({ time: e.t, label: '从存档继续', current: found.length === 0, completed: found.length > 0 });
+      continue;
+    }
     const name = core
       ? coreLabels[e.key]
       : (labels[e.key] ??

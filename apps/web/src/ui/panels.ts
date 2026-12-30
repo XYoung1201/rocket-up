@@ -11,6 +11,7 @@ import { h, group, field, note, seg, chips, markChip, toggle, range, select, num
 import { Chart } from './chart';
 import { CLIMATE_NAMES, type ClimateMode } from './climate';
 import { COMP_COLORS } from './colors';
+import { Archive, archivePanel } from './archive';
 import { Leap, moonStart, shipKind, shipPanel } from './ship';
 
 interface Panel {
@@ -32,7 +33,10 @@ export class Flyout {
   private origin: HTMLButtonElement | null = null;
 
   leap = new Leap(() => {});
+  archive: Archive;
   constructor(world: World) {
+    this.archive = new Archive(world);
+    this.archive.onChange = () => this.cur === 'archive' && !this.body.contains(document.activeElement?.closest('input') ?? null) && this.refresh();
     this.panels = {
       mission: missionPanel(),
       rocket: rocketPanel(),
@@ -40,6 +44,7 @@ export class Flyout {
       attitude: attitudePanel(),
       companions: companionsPanel(),
       ship: shipPanel(() => this.leap),
+      archive: archivePanel(() => this.archive, () => this.close()),
       view: viewPanel(world),
     };
     this.entries.forEach((b) =>

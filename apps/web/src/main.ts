@@ -12,6 +12,7 @@ import { icon, installSymbols } from './ui/icons';
 import { Pilot } from './ui/pilot';
 import { Leap, shipName, shipStrip } from './ui/ship';
 import { Ending } from './ui/ending';
+import { Director } from './ui/director';
 import { deck } from './ui/audio';
 import { bootConfig, copyShareLink, screenshot } from './ui/tools';
 
@@ -22,10 +23,12 @@ const world = new World($<HTMLCanvasElement>('gl'));
 (window as unknown as { __ru: unknown }).__ru = { world, store };
 const panel = new Flyout(world);
 panel.leap = new Leap((m) => overview.notify(m, true));
+panel.archive.notify = (m, calm) => overview.notify(m, calm);
 world.onBlast = (d) => deck.explosion(d);
 world.storm.onStrike = (d, k) => deck.thunder(d, k);
 const data = new Instruments();
 const overview = new Overview();
+overview.flights = () => panel.archive.flights.length;
 overview.onCore = () => world.mode === 'core' || world.mode === 'landing';
 const ending = new Ending();
 const sequence = new SequenceBar(
@@ -40,7 +43,7 @@ const sequence = new SequenceBar(
 );
 const pilot = new Pilot((m) => overview.notify(m, true));
 const compact = matchMedia('(max-width: 759px), (max-height: 539px)');
-const cameraButtons = document.querySelectorAll<HTMLButtonElement>('#cameras button');
+const cameraButtons = document.querySelectorAll<HTMLButtonElement>('#cameras [data-cam]');
 const cameraSelect = $<HTMLSelectElement>('cameraSelect');
 const jump = $('skip');
 const locationTitle = jump.parentElement!;
@@ -73,6 +76,7 @@ function setClean(on: boolean) {
 function choose(mode: CamMode) {
   const btn = document.querySelector<HTMLButtonElement>('[data-cam="' + mode + '"]');
   if (!btn || btn.disabled || btn.hidden) return;
+  director.set(false);
   if (body.classList.contains('big-dock')) data.show('');
   world.setMode(mode);
   if (compact.matches) closeTools();
@@ -106,7 +110,50 @@ cameraButtons.forEach((b) => {
   cameraSelect.add(new Option(b.textContent!, b.dataset.cam));
   b.addEventListener('click', () => choose(b.dataset.cam as CamMode));
 });
+const available = (mode: CamMode) => {
+  const b = document.querySelector<HTMLButtonElement>('[data-cam="' + mode + '"]');
+  return !!b && !b.disabled && !b.hidden;
+};
+const director = new Director({
+  get mode() {
+    return world.mode;
+  },
+  get dragged() {
+    return world.dragged;
+  },
+  can: available,
+  cut(mode) {
+    world.setMode(mode);
+    updateCameras();
+  },
+});
+const autoCam = $<HTMLButtonElement>('autoCam');
+const autoOption = new Option('自动导播', 'auto');
+cameraSelect.add(autoOption);
+function autoState() {
+  autoCam.classList.toggle('on', director.on);
+  autoCam.setAttribute('aria-pressed', String(director.on));
+  autoCam.title = director.on ? '自动导播已开启，手动选择机位即退出（0）' : '开启自动导播（0）';
+  autoOption.textContent = director.on ? '自动导播 ✓' : '自动导播';
+  $('pickCamera').classList.toggle('auto', director.on);
+}
+function toggleDirector() {
+  const on = !director.on;
+  // 重新开启时清除手动视角，否则会立即退出
+  if (on && world.dragged) world.setMode(world.mode);
+  director.set(on, true);
+  overview.notify(on ? '自动导播已开启，镜头随飞行进程切换' : '自动导播已关闭', true);
+}
+director.onChange = autoState;
+autoState();
+autoCam.addEventListener('click', toggleDirector);
 cameraSelect.addEventListener('change', () => {
+  if (cameraSelect.value === 'auto') {
+    toggleDirector();
+    cameraSelect.value = world.mode;
+    cameraSelect.blur();
+    return;
+  }
   choose(cameraSelect.value as CamMode);
   $('cameraLabel').textContent = cameraSelect.selectedOptions[0].textContent;
   cameraSelect.blur();
@@ -238,7 +285,8 @@ addEventListener('keydown', (e) => {
       else data.show('');
       break;
     default:
-      if (keys[+e.key - 1]) choose(keys[+e.key - 1]);
+      if (e.key === '0') toggleDirector();
+      else if (keys[+e.key - 1]) choose(keys[+e.key - 1]);
   }
 });
 
@@ -264,6 +312,7 @@ store.on('reset', () => {
   }
   phase = '';
   sat = false;
+  director.restore();
 });
 function syncPhase(tm: Telemetry) {
   if (phase === tm.phase && sat === !!tm.sat) return;
@@ -346,6 +395,9 @@ function loop(now: number) {
     deck.update(tm, world.mode);
     deck.climate(world.rainLevel, world.windLevel);
     updateCameras();
+    // 暂停或正在操作面板时不轮换镜头
+    director.update(tm, store.running && !panel.cur ? 0.08 : 0);
+    panel.archive.update(tm);
     sequence.update(tm);
     panel.leap.update(tm);
     panel.tick(tm);

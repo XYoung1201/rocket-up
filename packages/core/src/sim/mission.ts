@@ -32,6 +32,7 @@ import {
 } from '../attitude/adcs';
 import { gravityGradientTorque, aeroForceTorque, srpForceTorque, magneticTorque } from '../attitude/disturbance';
 import { Mekf, GyroModel } from '../attitude/estimation';
+import type { OrbitState } from './archive';
 import type { ContThrustSnap, ReturnSnap, CompanionSpec, TransferKind, RecoveryInfo, RecoveryMilestone, SequenceStep,
   MissionConfig, Phase, SimEvent, EventLevel, EventDomain, Telemetry, RocketSnap, SatSnap, DebrisSnap, StationSnap, ManeuverPlan, ManeuverRequest, Command, VehicleGeometry,
 } from './types';
@@ -70,6 +71,8 @@ interface Rocket {
   guidance: ClosedLoopGuidance | null; nextGuidT: number;
   restartsLeft: number;
 }
+
+const fmtMetText = (t: number) => (t < 86400 ? '' : `${Math.floor(t / 86400)} 天 `) + new Date((t % 86400) * 1000).toISOString().slice(11, 19);
 
 /** 霍尔推力器比冲 s */
 const EP_ISP = 1800;
@@ -1453,6 +1456,75 @@ export class MissionSim {
       this.phase = 'FAILED';
       this.breakup = { kind: 'satellite', t: this.t, lat: L.landing?.lat ?? 0, lon: L.landing?.lon ?? 0, alt: 0, peakHeat: 0, peakG: 0, duration: 0, speed: L.touchdown };
     }
+  }
+
+  /** 导出当前在轨状态。不能存档时返回原因。 */
+  saveOrbit(): OrbitState | string {
+    const S = this.sat;
+    if (!S || this.phase !== 'ORBIT') return '航天器入轨并与火箭分离后才能存档';
+    if (this.capsule || this.returning) return '返回过程中不能存档';
+    if (S.reentry || norm(S.r) < R_EARTH + 120e3) return '再入过程中不能存档';
+    if (S.burning || this.maneuvers.some((m) => m.status === 'slewing' || m.status === 'burning')) return '变轨机动执行中，关机后再存档';
+    const L = this.lunar;
+    const lunar = L ? L.save() : null;
+    if (L && (!lunar || (L.guided && L.phase !== 'LANDED'))) return '登月舱正在执行制动、下降或上升，结束后再存档';
+    const st = S.settings, X = this.xfer, C = S.cont;
+    return structuredClone<OrbitState>({
+      v: 1, t: this.t, r: S.r, vel: S.v, q: S.q, w: S.w, h: S.h, prop: S.prop, deploy: S.deploy, sada: S.sada, soc: S.soc, age: this.t - S.sepT,
+      mode: C?.on ? C.prev : st.mode, law: st.law, actuator: st.actuator, auto: st.autoSequence, target: st.target, inertialQ: st.inertialQ, spin: st.spin,
+      maneuvers: this.maneuvers.filter((m) => m.status === 'planned').map((m) => ({ label: m.label, tIgn: m.tIgn, dvRtn: m.dvRtn, duration: m.duration })),
+      thrust: C && { on: C.on, acc: C.acc, axes: C.axes, stopAlt: C.stopAlt, dv: C.dv, used: C.used, time: C.time },
+      transfer: X && (X.stage === 'cruise' || X.stage === 'done') ? { stage: X.stage, tArr: X.tArr, miss: X.miss, minMoon: Number.isFinite(X.minMoon) ? X.minMoon : null, flags: [...X.flags] } : null,
+      lunar,
+    });
+  }
+
+  /** 从存档状态继续飞行。s 须先经 sanitizeOrbitState 校验。 */
+  restoreOrbit(s: OrbitState): boolean {
+    const sc = this.cfg.satellite;
+    if (this.phase !== 'PRELAUNCH' || (s.lunar && sc.kind !== 'lanyue')) return false;
+    this.t = s.t;
+    this.updateEphemeris();
+    const R = this.rocket;
+    R.r = [...s.r];
+    R.v = [...s.vel];
+    R.liftoff = true;
+    R.engineOn = false;
+    R.throttle = R.thrust = 0;
+    R.boosters = R.boostersBurning = R.fairing = false;
+    R.stage = this.spec.stages.length - 1;
+    R.q = [...s.q];
+    this.orbitAchievedT = s.t - s.age;
+    this.separatePayload();
+    this.debris = [];
+    this.events = [];
+    const S = this.sat!;
+    S.r = [...s.r];
+    S.v = [...s.vel];
+    S.q = [...s.q];
+    S.w = [...s.w];
+    S.h = S.h.map((_, i) => clamp(s.h[i] ?? 0, -sc.rw.hMax, sc.rw.hMax));
+    S.prop = Math.min(sc.propellant, s.prop);
+    S.deploy = s.deploy;
+    S.deploying = s.deploy > 0 && s.deploy < 1;
+    S.sada = s.sada;
+    S.soc = s.soc;
+    S.sepT = s.t - s.age;
+    Object.assign(S.settings, { mode: s.mode, law: s.law, actuator: s.actuator, autoSequence: s.auto, target: { ...s.target }, inertialQ: [...s.inertialQ], spin: { ...s.spin } });
+    if (s.lunar) {
+      this.enterLunar();
+      this.lunar!.restore(s.lunar, S.q);
+    }
+    this.maneuvers = s.maneuvers.map((m) => ({ ...m, id: this.manId++, dv: norm(m.dvRtn), status: 'planned', delivered: 0 }));
+    if (s.thrust) S.cont = { ...s.thrust, phase: s.thrust.on ? 'SLEW' : 'OFF', prev: s.mode === 'THRUST' ? 'NADIR' : s.mode, below: s.thrust.stopAlt === null || this.meanAlt() < s.thrust.stopAlt };
+    if (this.xfer && s.transfer) {
+      const x = s.transfer;
+      Object.assign(this.xfer, { stage: x.stage, tArr: x.tArr, miss: x.miss, minMoon: x.minMoon ?? Infinity, flags: new Set(x.flags) });
+    } else this.xfer = null;
+    const where = this.lunar ? (this.lunar.phase === 'LANDED' ? '月面' : '月球附近') : fmtOrbit(rvToElements(S.r, S.v));
+    this.result = { status: 'success', text: `从存档继续：${where}` };
+    this.log('major', 'orbit', 'restore', `已载入飞行存档，从 T+${fmtMetText(s.t)} 继续，${where}`);
+    return true;
   }
 
   /** 跳过发射与奔月，直接从环月圆轨道开始 */
