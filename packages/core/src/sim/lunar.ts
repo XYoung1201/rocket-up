@@ -165,7 +165,7 @@ export class LunarFlight {
     this.fixed = null;
     this.r = addScaled(this.r, up, 0.02);
     this.v = cross(scale(this.spinAxis, this.body.spin), this.r);
-    this.say('ly-lift', 'major', `登月舱主发动机点火，从${this.body.ground}起飞`, false);
+    this.say('ly-lift', 'major', `${this.cabin}主发动机点火，从${this.body.ground}起飞`, false);
     return null;
   }
 
@@ -181,7 +181,7 @@ export class LunarFlight {
     this.ascentDir = unit(sub(this.v, scale(unit(this.r), dot(this.v, unit(this.r)))));
     this.liftT = this.t - 60;
     this.phase = 'ASCENT';
-    this.say('ly-abort', 'warn', `中止着陆，登月舱转入上升，返回${this.body.orbit}轨道`, false);
+    this.say('ly-abort', 'warn', `中止着陆，${this.cabin}转入上升，返回${this.body.orbit}轨道`, false);
     return null;
   }
 
@@ -433,12 +433,17 @@ export class LunarFlight {
       this.phase = 'ORBIT';
       const o = this.orbit;
       const ok = o.hp > 10e3;
-      this.say('ly-ascent-done', ok ? 'success' : 'fail', ok ? `登月舱重返${this.body.orbit}轨道 ${(o.hp / 1000).toFixed(0)} × ${(o.ha / 1000).toFixed(0)} km，剩余推进剂 ${this.veh.prop.toFixed(0)} kg` : `推进剂耗尽，未能进入${this.body.orbit}轨道`, false);
+      this.say('ly-ascent-done', ok ? 'success' : 'fail', ok ? `${this.cabin}重返${this.body.orbit}轨道 ${(o.hp / 1000).toFixed(0)} × ${(o.ha / 1000).toFixed(0)} km，剩余推进剂 ${this.veh.prop.toFixed(0)} kg` : `推进剂耗尽，未能进入${this.body.orbit}轨道`, false);
       return null;
     }
     const cross0 = sub(this.v, add(scale(up, vv), scale(flat, vh)));
     const a = add(add(scale(flat, ah), scale(up, av)), scale(cross0, -0.15));
     return { dir: unit(a), acc: Math.min(norm(a), rest < 12 ? Math.max(0.8, rest / 1.2) : Infinity) };
+  }
+
+  /** 载人舱段的称呼，只有落月时叫登月舱 */
+  private get cabin() {
+    return this.body.id === 'moon' ? '登月舱' : '着陆舱';
   }
 
   separate() {
@@ -448,7 +453,7 @@ export class LunarFlight {
     this.stage = { r: addScaled(this.r, x, -3.75), v: addScaled(this.v, x, -0.9), q: [...this.q] as Quat, w: [0.01, 0.035, 0.02], alive: true };
     this.v = addScaled(this.v, x, 0.25);
     this.sepHold = 2.6;
-    this.say('ly-sep', 'major', `推进舱分离，登月舱接替减速（剩余推进剂 ${(this.veh.prop / 1000).toFixed(2)} t）`);
+    this.say('ly-sep', 'major', `推进舱分离，${this.cabin}接替减速（剩余推进剂 ${(this.veh.prop / 1000).toFixed(2)} t）`);
   }
 
   private stepStage(h: number) {
@@ -489,7 +494,7 @@ export class LunarFlight {
     if (ok) this.q = qFromBasis(up, cross(z, up), z);
     this.fixed = { r: toMoonFixed(this.r, b), q: qMul(qConj(qFromBasis(b.x, b.y, b.z)), this.q) };
     this.phase = ok ? 'LANDED' : 'FAILED';
-    if (ok) this.say('ly-landed', 'success', `登月舱软着陆：${where}，触地速度 ${vv.toFixed(1)} m/s，剩余推进剂 ${this.veh.prop.toFixed(0)} kg`, false);
+    if (ok) this.say('ly-landed', 'success', `${this.cabin}软着陆：${where}，触地速度 ${vv.toFixed(1)} m/s，剩余推进剂 ${this.veh.prop.toFixed(0)} kg`, false);
     else this.say('ly-crash', 'fail', `着陆器撞击${this.body.ground}：${where}，竖直 ${vv.toFixed(0)} m/s，水平 ${vh.toFixed(0)} m/s`, false);
   }
 

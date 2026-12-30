@@ -103,7 +103,9 @@ const EVENTS: Record<string, string> = {
   'ly-lift': '月面起飞',
   'ly-ascent-done': '重返环月轨道',
 };
-export const shipEvent = (e: SimEvent) => EVENTS[e.key];
+/** 事件本身不带天体，着陆与起飞的称呼从正文取 */
+export const shipEvent = (e: SimEvent) => (e.text.startsWith('着陆舱') ? { 'ly-landed': '着陆舱着陆', 'ly-lift': '着陆舱起飞' }[e.key] : undefined) ?? EVENTS[e.key];
+export const cabinName = (body?: LandingBody) => (!body || body === 'moon' ? '登月舱' : '着陆舱');
 
 /** 下一个关键动作的剩余时间 s，未知时为 null */
 function ahead(tm: Telemetry): number | null {
@@ -320,7 +322,7 @@ export function shipPanel(leap: () => Leap) {
       { k: 'orbit', label: '环绕轨道', wide: true },
       { k: 'thr', label: '发动机推力', unit: '%' },
       { k: 'sun', label: '太阳高度角', unit: '°' },
-      { k: 'prop', label: '登月舱推进剂', unit: 'kg' },
+      { k: 'prop', label: cabinName(tm.lunar?.body) + '推进剂', unit: 'kg' },
       { k: 'stage', label: '推进舱推进剂', unit: 'kg' },
       { k: 'pos', label: '星下点', wide: true },
     ]);
@@ -380,27 +382,29 @@ const START_NOTE: Record<LandingBody, string> = {
   mercury: '没有大气，环绕速度约 3 km/s，阳光比地球附近强六倍多。发动机推力按 2.4 倍计算，着陆后推进剂不够返回轨道。',
 };
 
+/** 面板在弹道算完或配置变化时会整体重绘，选择放在外面才不会变回月球 */
+const chosen: { body: LandingBody; alt: Partial<Record<LandingBody, string>> } = { body: 'moon', alt: {} };
+
 /** 跳过发射与转移飞行，直接从环绕月球、火星或水星的轨道开始 */
 export function moonStart() {
-  let body: LandingBody = 'moon';
-  let alt = '';
   const about = note('');
   const box = h('div', {});
   const go = h('button', { class: 'btn go' });
   const show = () => {
-    const B = BODIES[body];
-    alt = String(B.orbits[0]);
-    about.textContent = START_NOTE[body];
+    const B = BODIES[chosen.body];
+    const alt = (chosen.alt[B.id] ??= String(B.orbits[0]));
+    about.textContent = START_NOTE[B.id];
     go.textContent = `直接从${B.orbit}轨道开始`;
-    box.replaceChildren(field('轨道高度', select([...B.orbits].sort((a, b) => a - b).map((k): [string, string] => [String(k), `${k} km`]), alt, (x) => (alt = x))));
+    box.replaceChildren(field('轨道高度', select([...B.orbits].sort((a, b) => a - b).map((k): [string, string] => [String(k), `${k} km`]), alt, (x) => (chosen.alt[B.id] = x))));
   };
-  const pick = chips(Object.values(BODIES).map((b): [string, string] => [b.id, b.name]), body, (v) => {
-    body = v as LandingBody;
+  const pick = chips(Object.values(BODIES).map((b): [string, string] => [b.id, b.name]), chosen.body, (v) => {
+    chosen.body = v as LandingBody;
     markChip(pick, v);
     show();
   });
   go.addEventListener('click', () => {
-    store.command({ cmd: 'moon-orbit', alt: +alt, body });
+    const { body } = chosen;
+    store.command({ cmd: 'moon-orbit', alt: +chosen.alt[body]!, body });
     document.getElementById('flyClose')?.click();
   });
   show();
