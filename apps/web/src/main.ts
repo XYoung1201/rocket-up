@@ -359,6 +359,7 @@ store.on('paths', () => world.setOrbitPath(store.orbitPath));
 store.on('link', () => {
   if (!store.connected && !store.config) $('boot').querySelector('p')!.textContent = '正在重新连接仿真服务…';
 });
+store.on('resumed', () => overview.notify('连接已恢复，任务从断开处继续', true));
 store.on('reset', () => {
   if (phase && phase !== 'PRELAUNCH') {
     closeTools();

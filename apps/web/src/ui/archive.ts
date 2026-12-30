@@ -60,11 +60,19 @@ export class Archive {
   flights = parseFlights(read());
   private names = new Map<string, string>();
   private lastAuto = performance.now();
+  /** 「上次飞行」是否由当前这次飞行写入 */
+  private own = false;
+  private flightNo = 0;
   onChange = () => {};
   notify: (m: string, calm?: boolean) => void = () => {};
 
   constructor(private world: World) {
     store.on('saved', () => void this.receive());
+    store.on('reset', () => {
+      this.own = false;
+      this.flightNo++;
+    });
+    store.on('lost', () => this.rescue());
     document.addEventListener('visibilitychange', () => document.hidden && this.auto());
   }
 
@@ -99,11 +107,16 @@ export class Archive {
     if (!tm?.sat || !store.config) return;
     const craft = store.config.satellite.name.split(' ')[0];
     const flight: Flight = { id: m.key, name: auto ? '上次飞行' : name || `${craft} ${this.flights.filter((x) => x.id !== AUTO).length + 1}`, at: Date.now(), craft, where: whereText(tm), met: tm.t, config: snapshot(), state: m.state };
+    const no = this.flightNo;
     if (!document.hidden) flight.thumb = await this.thumbnail();
     else flight.thumb = this.flights.find((x) => x.id === AUTO)?.thumb;
+    // 截图期间换了任务，不能再用旧任务覆盖「上次飞行」
+    if (auto && no !== this.flightNo) return;
     const rest = this.flights.filter((x) => x.id !== flight.id);
     if (!auto && rest.filter((x) => x.id !== AUTO).length >= MAX) return this.notify(`最多保存 ${MAX} 个存档，请先删除不需要的`);
-    if (this.write([flight, ...rest]) && !auto) this.notify(`已存档：${flight.name}`, true);
+    const stored = this.write([flight, ...rest]);
+    if (auto) this.own = stored;
+    if (stored && !auto) this.notify(`已存档：${flight.name}`, true);
   }
 
   private thumbnail(): Promise<string | undefined> {
@@ -131,7 +144,24 @@ export class Archive {
   load(id: string) {
     const x = this.flights.find((k) => k.id === id);
     const config = x && sanitize(x.config);
-    if (x && config) store.send({ type: 'restore', config, state: x.state });
+    if (!x || !config) return this.notify('存档内容已损坏，无法载入');
+    if (!store.send({ type: 'restore', config, state: x.state })) this.notify('连接中断，存档没有载入，恢复后请重试');
+  }
+
+  /** 断线太久，服务端已放弃原会话：在轨飞行从自动存档继续，否则保留任务设置 */
+  private rescue() {
+    const tm = store.latest()!;
+    const paused = !store.running && !store.replay;
+    const x = this.own && tm.sat && tm.phase !== 'FAILED' ? this.flights.find((k) => k.id === AUTO) : null;
+    if (x) {
+      this.load(AUTO);
+      if (paused) store.send({ type: 'control', action: 'pause' });
+      this.notify(`连接中断过久，已从 ${fmtMet(x.met).split('.')[0]} 的自动存档继续`, true);
+      return;
+    }
+    const config = sanitize(snapshot());
+    if (config) store.send({ type: 'configure', config });
+    if (tm.phase !== 'PRELAUNCH') this.notify('连接中断过久，这次飞行没有保留下来，任务设置已恢复');
   }
   rename(id: string, name: string) {
     this.write(this.flights.map((x) => (x.id === id ? { ...x, name: name.trim().slice(0, 24) || x.name } : x)));

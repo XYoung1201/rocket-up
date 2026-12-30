@@ -64,6 +64,8 @@ export class Session {
   history: HistoryRow[] = [];
   private nextHist = -Infinity;
   private planSeq = 0;
+  /** 每换一次任务加一，重连时用来判断客户端的画面是否还是同一次飞行 */
+  private era = 1;
 
   constructor(
     private out: Sender,
@@ -80,8 +82,33 @@ export class Session {
   }
 
   dispose() {
+    this.detach();
+    this.planSeq++;
+  }
+
+  /** 连接中断：停住仿真，保留全部状态 */
+  detach() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.out = () => {};
+  }
+
+  /** 接上新的连接，从停住的时刻继续。era 与 after 为客户端最后见到的任务编号和事件编号。 */
+  attach(out: Sender, era: number, after: number) {
+    this.detach();
+    this.out = out;
+    this.lastTick = performance.now();
+    this.lastPath = 0;
+    if (era === this.era) {
+      this.lastEventId = Math.min(this.lastEventId, Math.max(0, after));
+      this.send({ type: 'resumed', config: this.cfg, plan: this.plan, planning: this.planning });
+    } else {
+      // 断线期间任务已经复位或换过，让客户端整体重来
+      this.lastEventId = 0;
+      this.hello();
+    }
+    this.send({ type: 'clock', running: this.running, warp: this.warp });
+    this.timer = setInterval(() => this.tick(), TICK_MS);
   }
 
   private send(obj: unknown) {
@@ -92,6 +119,7 @@ export class Session {
     this.send({
       type: 'hello',
       sessionId: this.id,
+      era: this.era,
       config: this.cfg,
       geometry: this.sim.geometry(),
       site: this.sim.site,
@@ -112,7 +140,8 @@ export class Session {
     this.history = [];
     this.nextHist = -Infinity;
     this.lastEventId = 0;
-    this.send({ type: 'reset', config: this.cfg, geometry: this.sim.geometry(), site: this.sim.site, plan: this.plan });
+    this.era++;
+    this.send({ type: 'reset', era: this.era, config: this.cfg, geometry: this.sim.geometry(), site: this.sim.site, plan: this.plan });
   }
 
   async replan() {

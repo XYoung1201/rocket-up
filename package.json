@@ -10,7 +10,7 @@
     "build": "npm run build -w @rocket-up/web",
     "pack:local": "npm run build && node scripts/pack-local.mjs",
     "start": "npm run build && npm run start -w @rocket-up/server",
-    "test": "npm test -w @rocket-up/core && npm test -w @rocket-up/web",
+    "test": "npm test -w @rocket-up/core && npm test -w @rocket-up/server && npm test -w @rocket-up/web",
     "typecheck": "tsc -p packages/core && tsc -p apps/server && tsc -p apps/web"
   },
   "devDependencies": {

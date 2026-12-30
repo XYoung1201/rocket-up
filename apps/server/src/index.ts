@@ -7,13 +7,15 @@
  *   WS   /ws                                 实时仿真会话
  * 生产模式下同时托管 apps/web/dist 静态文件。
  */
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { defaultMissionConfig, type MissionConfig } from '@rocket-up/core';
 import { Session, catalog, type ClientMsg } from '@rocket-up/core';
+import { SessionKeeper } from './keeper.js';
 import { planAscentAsync } from './planner.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -49,7 +51,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET,POST' });
       return res.end();
     }
-    if (url.pathname === '/api/health') return json(res, 200, { ok: true, sessions: sessions.size, uptime: process.uptime() });
+    if (url.pathname === '/api/health') return json(res, 200, { ok: true, sessions: sessions.size, held: keeper.size, uptime: process.uptime() });
     if (url.pathname === '/api/catalog') return json(res, 200, catalog());
     if (url.pathname === '/api/plan' && req.method === 'POST') {
       const body = JSON.parse((await readBody(req)) || '{}') as Partial<MissionConfig>;
@@ -78,15 +80,36 @@ const server = http.createServer(async (req, res) => {
 });
 
 const sessions = new Map<string, Session>();
+const keeper = new SessionKeeper(Number(process.env.ROCKET_UP_KEEP_MS) || undefined);
+/** 在线连接，键为重连令牌 */
+const live = new Map<string, { ws: WebSocket; session: Session; missed: number }>();
 
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1 << 20 });
-wss.on('connection', (ws) => {
-  const session = new Session((msg) => {
+wss.on('connection', (ws, req) => {
+  const send = (msg: unknown) => {
     if (ws.readyState === 1) ws.send(JSON.stringify(msg));
-  }, planAscentAsync);
+  };
+  const q = new URL(req.url ?? '/', 'http://localhost').searchParams;
+  const old = q.get('resume') ?? '';
+  // 网络切换时客户端可能先于服务端发现断线，此时直接接管仍挂在旧连接上的会话
+  const stale = live.get(old);
+  if (stale) {
+    live.delete(old);
+    stale.ws.terminate();
+  }
+  const kept = stale?.session ?? keeper.take(old);
+  const token = randomUUID();
+  send({ type: 'token', token });
+  if (kept) kept.attach(send, Number(q.get('era')) || 0, Number(q.get('after')) || 0);
+  const session = kept ?? new Session(send, planAscentAsync);
   sessions.set(session.id, session);
+  live.set(token, { ws, session, missed: 0 });
   // 没有监听时，畸形帧或超长消息引发的错误会让整个进程退出
   ws.on('error', () => {});
+  ws.on('pong', () => {
+    const x = live.get(token);
+    if (x) x.missed = 0;
+  });
   ws.on('message', (data) => {
     try {
       session.handle(JSON.parse(data.toString()) as ClientMsg);
@@ -94,11 +117,31 @@ wss.on('connection', (ws) => {
       ws.send(JSON.stringify({ type: 'error', message: (e as Error).message }));
     }
   });
-  ws.on('close', () => {
-    session.dispose();
+  ws.on('close', (code) => {
+    if (!live.delete(token)) return; // 会话已被新连接接管
     sessions.delete(session.id);
+    // 主动关闭页面时不必保留
+    if (code === 1000 || code === 1001) session.dispose();
+    else keeper.hold(token, session);
   });
 });
+
+/** 心跳：连续两次没有回应视为断线，停住它的仿真 */
+const BEAT_MS = 15e3;
+let beat = performance.now();
+setInterval(() => {
+  const late = performance.now() - beat > BEAT_MS * 1.3;
+  beat = performance.now();
+  // 本进程刚刚卡顿过，回应可能还在排队，这一轮不计
+  if (late) return;
+  for (const x of live.values()) {
+    if (x.missed >= 2) x.ws.terminate();
+    else {
+      x.missed++;
+      x.ws.ping();
+    }
+  }
+}, BEAT_MS).unref();
 
 server.listen({ port: PORT, host: process.env.ROCKET_UP_HOST }, () => {
   console.log(`🚀 Rocket Up 仿真服务已启动：http://${process.env.ROCKET_UP_HOST ?? 'localhost'}:${PORT}  (WebSocket /ws)`);

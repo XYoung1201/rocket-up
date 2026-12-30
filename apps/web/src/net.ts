@@ -33,6 +33,8 @@ export interface HistSample {
 }
 
 type Listener = () => void;
+/** 这么久收不到任何消息就重连 ms */
+const SILENCE = 15e3;
 
 export class Store {
   ws: WebSocket | null = null;
@@ -79,6 +81,12 @@ export class Store {
   pending: Record<string, unknown> | null = null;
   private worker: Worker | null = null;
   private everOpen = false;
+  /** 断线后凭令牌接回原会话，era 与 seen 说明本机看到了哪次任务的哪个事件 */
+  private token = '';
+  private era = 0;
+  private seen = 0;
+  private heard = 0;
+  private watch = 0;
 
   connect() {
     const q = new URLSearchParams(location.search).get('engine');
@@ -88,7 +96,13 @@ export class Store {
     const url = (import.meta.env.VITE_WS_URL as string | undefined) ?? `${proto}://${location.host}${import.meta.env.BASE_URL}ws`;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(url);
+      const u = new URL(url, location.href);
+      if (this.token) {
+        u.searchParams.set('resume', this.token);
+        u.searchParams.set('era', String(this.era));
+        u.searchParams.set('after', String(this.seen));
+      }
+      ws = new WebSocket(u);
     } catch {
       return this.startLocal();
     }
@@ -96,8 +110,19 @@ export class Store {
     ws.onopen = () => {
       this.everOpen = true;
       this.connected = true;
+      this.heard = performance.now();
       this.emit('link');
     };
+    // 遥测从不间断。久无消息说明连接已经失效，不等浏览器发现，直接重连。
+    clearInterval(this.watch);
+    this.watch = window.setInterval(() => {
+      if (!this.connected || performance.now() - this.heard < SILENCE) return;
+      ws.onclose = ws.onmessage = null;
+      ws.close();
+      this.connected = false;
+      this.emit('link');
+      this.connect();
+    }, 3000);
     ws.onclose = () => {
       this.connected = false;
       // 首次就连不上后端（静态托管、仅打开 dist）时改用内置引擎；曾经连上则继续重连。
@@ -105,12 +130,16 @@ export class Store {
       this.emit('link');
       setTimeout(() => this.connect(), 1500);
     };
-    ws.onmessage = (e) => this.onMsg(JSON.parse(e.data));
+    ws.onmessage = (e) => {
+      this.heard = performance.now();
+      this.onMsg(JSON.parse(e.data));
+    };
   }
 
   private startLocal() {
     if (this.worker) return;
     this.ws = null;
+    clearInterval(this.watch);
     this.engine = 'local';
     const w = new Worker(new URL('./engine/sim.worker.ts', import.meta.url), { type: 'module' });
     this.worker = w;
@@ -130,6 +159,7 @@ export class Store {
   record = new Recorder();
   /** 正在回放时为播放器，画面和仪表改读它的遥测 */
   replay: Player | null = null;
+  private fresh = false;
   private held: { tm: Telemetry; events: SimEvent[]; running: boolean; warp: number; effWarp: number; orbit: Vec3[]; ground: number[][]; queue: any[] } | null = null;
 
   startReplay(at?: number) {
@@ -197,9 +227,12 @@ export class Store {
     this.emit('clock');
   }
 
-  send(obj: unknown) {
+  /** 连接中断时返回 false，指令不会补发 */
+  send(obj: unknown): boolean {
     if (this.worker) this.worker.postMessage(obj);
-    else if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
+    else if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(obj));
+    else return false;
+    return true;
   }
   control(action: string, value?: number) {
     if (this.replay) {
@@ -214,7 +247,10 @@ export class Store {
       this.emit('error');
       return;
     }
-    this.send({ type: 'command', command });
+    if (!this.send({ type: 'command', command })) {
+      this.lastError = '连接中断，指令没有发出，恢复后请重试。';
+      this.emit('error');
+    }
   }
   configure(config: unknown) {
     if(!this.connected || this.tm?.phase && this.tm.phase!=='PRELAUNCH')return;
@@ -244,6 +280,7 @@ export class Store {
   }
 
   private onMsg(m: any) {
+    if (m.type === 'tm' && m.events?.length) this.seen = m.events[m.events.length - 1].id;
     if (this.held && (m.type === 'tm' || m.type === 'paths' || m.type === 'clock')) {
       // 仿真已暂停，只留最后一帧和带事件的帧，退出回放时补上。
       if (m.type === 'tm') {
@@ -254,7 +291,24 @@ export class Store {
       return;
     }
     switch (m.type) {
+      case 'token':
+        this.fresh = !!this.token;
+        this.token = m.token;
+        break;
+      case 'resumed':
+        this.fresh = false;
+        this.config = m.config;
+        this.plan = m.plan;
+        this.planning = m.planning;
+        this.emit('plan');
+        this.emit('resumed');
+        break;
       case 'hello':
+        // 带着旧令牌重连却得到新会话：原任务已不在服务端，趁本机状态还在时通知界面补救
+        if (this.fresh && m.era === 1 && this.latest()) this.emit('lost');
+        this.fresh = false;
+        this.era = m.era;
+        this.seen = 0;
         if (this.pending) {
           // 后端会话先以默认配置建立，再应用分享 / 存档的配置。
           const cfg = this.pending;
@@ -274,6 +328,8 @@ export class Store {
         this.emit('reset');
         break;
       case 'reset':
+        this.era = m.era;
+        this.seen = 0;
         this.config = m.config;
         this.geometry = m.geometry;
         this.site = m.site;
