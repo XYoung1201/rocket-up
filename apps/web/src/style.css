@@ -2935,3 +2935,47 @@ dialog h2 {
     display: none;
   }
 }
+
+/* 受力分析 */
+.force {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 10px;
+  padding: 8px 0;
+  font-size: 13px;
+}
+.force span {
+  color: var(--muted);
+}
+.force b {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.force-bar {
+  grid-column: 1 / -1;
+  height: 10px;
+  border-radius: 3px;
+  overflow: hidden;
+  position: relative;
+  background: #1b2c41;
+}
+.force-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #32639a, #5fa8e8);
+  transition: width 0.25s;
+}
+.force-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(90deg, transparent 0 calc(100% / 13 - 1px), rgb(16 28 44 / 0.85) calc(100% / 13 - 1px) calc(100% / 13));
+}
+.force.off {
+  opacity: 0.45;
+}
+@media (prefers-reduced-motion: reduce) {
+  .force-bar i {
+    transition: none;
+  }
+}

@@ -8,7 +8,7 @@
  *   · 太阳翼展开改变惯量，按角动量守恒重新分配角速度
  */
 import {
-  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON, MU_MOON,
+  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON, MU_MOON, J2,
 } from '../constants';
 import {
   Quat, Vec3, Mat3, add, addScaled, clamp, cross, dot, norm, scale, sub, unit, neg, mulMV, inv3, DEG, RAD,
@@ -32,7 +32,7 @@ import {
 } from '../attitude/adcs';
 import { gravityGradientTorque, aeroForceTorque, srpForceTorque, magneticTorque } from '../attitude/disturbance';
 import { Mekf, GyroModel } from '../attitude/estimation';
-import type { ReturnSnap, CompanionSpec, TransferKind, RecoveryInfo, RecoveryMilestone, SequenceStep,
+import type { ContThrustSnap, ReturnSnap, CompanionSpec, TransferKind, RecoveryInfo, RecoveryMilestone, SequenceStep,
   MissionConfig, Phase, SimEvent, EventLevel, EventDomain, Telemetry, RocketSnap, SatSnap, DebrisSnap, StationSnap, ManeuverPlan, ManeuverRequest, Command, VehicleGeometry,
 } from './types';
 
@@ -71,6 +71,9 @@ interface Rocket {
   restartsLeft: number;
 }
 
+/** 霍尔推力器比冲 s */
+const EP_ISP = 1800;
+
 interface Debris {
   id: number; kind: DebrisSnap['kind']; index: number;
   release: NonNullable<DebrisSnap['release']>;
@@ -90,6 +93,8 @@ interface Sat {
   /** 控制力矩陀螺：框架角、框架角速度、奇异度量、本步输出力矩 */
   cmg: { delta: number[]; ddot: number[]; sing: number; sat: boolean; tau: Vec3; h0: number };
   nutation: number;
+  cont: (Omit<ContThrustSnap, 'meanAlt'> & { prev: AttMode; below: boolean }) | null;
+  accel: SatSnap['forces'];
 }
 
 export interface AscentPlan {
@@ -257,6 +262,7 @@ export class MissionSim {
             this.log('info', 'attitude', 'act', st.actuator === 'CMG' ? '执行机构切换为控制力矩陀螺（4 × SGCMG 金字塔构型，奇异鲁棒操纵律）' : '执行机构切换为反作用飞轮');
           }
           if (c.settings.mode && c.settings.mode !== prevMode) {
+            if (this.sat.cont?.on) this.stopCont('姿控模式改变，连续推力关闭', false);
             st.autoSequence = c.settings.autoSequence ?? false;
             this.sat.ctrl.reset();
             this.sat.qRefPrev = null;
@@ -306,6 +312,9 @@ export class MissionSim {
         break;
       case 'capsule':
         this.capsuleCommand(c);
+        break;
+      case 'thrust':
+        this.thrustCommand(c);
         break;
       case 'lander': {
         const L = this.lunar;
@@ -1279,6 +1288,7 @@ export class MissionSim {
       r: satR, v: satV, q: q0, w: tip, h: axes.map(() => 0), prop: sc.propellant, deploy: 0, deploying: false, sada: 0,
       settings, ctrl: new AttitudeController(), mekf: null, gyro, axes,
       mtq: [0, 0, 0], tauCtrl: [0, 0, 0], tauGG: [0, 0, 0], tauAero: [0, 0, 0], tauSrp: [0, 0, 0], tauMag: [0, 0, 0], fDrag: 0, fSrp: 0,
+      cont: null, accel: { grav: 0, harmonics: 0, third: 0, drag: 0, srp: 0, thrust: 0 },
       qRef: q0, qRefPrev: null, attErr: [0, 0, 0], attErrAngle: 0, rateErr: [0, 0, 0], wheelSat: false,
       soc: 0.92, pGen: 0, pLoad: 0, illum: 1, stAvail: false, bPrev: null,
       sepT: this.t, seqTimer: 0, burning: false, burnId: 0, dvBurn: 0, thrustDir: null, prevMode: 'NADIR',
@@ -1569,6 +1579,7 @@ export class MissionSim {
     if (!this.pilot.on) {
       this.autoSequence(dt);
       this.maneuverExecutive(dt);
+      this.contExecutive();
     }
     if (this.pilot.satBurn && S.prop <= 0) {
       this.pilot.satBurn = false;
@@ -1771,6 +1782,8 @@ export class MissionSim {
       tauThr = cross(sc.engine.offset, thrustB);
       mdot = sc.engine.thrust / (sc.engine.isp * G0);
     }
+    const push = S.cont?.phase === 'FIRE' && !this.pilot.on ? S.cont : null;
+    if (push) thrustB = add(thrustB, [m * push.acc, 0, 0]);
     const tauExt = this.t < S.extTorqueUntil ? S.extTorque : [0, 0, 0] as Vec3;
     const tauTotalExt = add(add(add(tauGG, aero.torque), add(srp.torque, tauMagRes)), add(tauThr, tauExt));
     const fNonGravB = add(add(aero.force, srp.force), thrustB);
@@ -1778,6 +1791,11 @@ export class MissionSim {
     // 第三体（步内冻结）
     let a3: Vec3 = [0, 0, 0];
     if (env.thirdBody || this.xfer) a3 = add(sunThirdBody(S.r, sun), moonThirdBody(S.r, moon));
+    S.accel = {
+      grav: norm(gravityAccel(S.r, { j2: false, j3j4: false })),
+      harmonics: env.j2 ? norm(sub(gravityAccel(S.r, { j2: true, j3j4: env.j3j4 }), gravityAccel(S.r, { j2: false, j3j4: false }))) : 0,
+      third: norm(a3), drag: S.fDrag / m, srp: S.fSrp / m, thrust: norm(thrustB) / m,
+    };
     const aExt = add(a3, scale(fNonGravI, 1 / m));
     // ---- RK4（平动 + 转动 + 飞轮）----
     const gopt = { j2: env.j2, j3j4: env.j3j4 };
@@ -1821,6 +1839,13 @@ export class MissionSim {
       S.v = before.v;
     }
     if (mdotRcs > 0) S.prop = Math.max(0, S.prop - mdotRcs * dt);
+    if (push) {
+      const used = Math.min(S.prop, ((m * push.acc) / (EP_ISP * G0)) * dt);
+      S.prop -= used;
+      push.used += used;
+      push.dv += push.acc * dt;
+      push.time += dt;
+    }
     if (mdot > 0) {
       S.prop = Math.max(0, S.prop - mdot * dt);
       S.dvBurn += (sc.engine.thrust / m) * dt;
@@ -2055,6 +2080,79 @@ export class MissionSim {
     }
   }
 
+  private thrustCommand(c: Extract<Command, { cmd: 'thrust' }>) {
+    const S = this.sat;
+    if (!S || (this.cfg.satellite.kind ?? 'satellite') !== 'satellite') return this.log('warn', 'orbit', 'cont', '只有在轨卫星装有电推进');
+    if (!c.on) return this.stopCont('连续推力关闭');
+    const C = (S.cont ??= { on: false, phase: 'OFF', acc: 1e-3, axes: [0, 1, 0], dv: 0, used: 0, time: 0, stopAlt: null, prev: 'NADIR', below: true });
+    if (c.acc !== undefined && Number.isFinite(c.acc)) C.acc = clamp(c.acc, 1e-5, 0.05);
+    if (c.axes) {
+      const a = c.axes.map((x) => clamp(Number(x) || 0, -1, 1)) as Vec3;
+      if (norm(a) < 1e-3) return this.log('warn', 'orbit', 'cont', '请先设置推力方向');
+      C.axes = a;
+    }
+    if (c.stopAlt !== undefined) C.stopAlt = c.stopAlt === null || !Number.isFinite(c.stopAlt) ? null : clamp(c.stopAlt, 150, 400000);
+    if (C.stopAlt !== null) C.below = this.meanAlt() < C.stopAlt;
+    if (C.on) return;
+    if (S.settings.mode === 'DETUMBLE' || S.settings.mode === 'OFF' || S.prop <= 0)
+      return this.log('warn', 'orbit', 'cont', S.prop <= 0 ? '推进剂已耗尽，无法开启连续推力' : '还没有建立三轴稳定，稍后再开启连续推力');
+    C.on = true;
+    C.dv = C.used = C.time = 0;
+    C.prev = S.settings.mode === 'THRUST' ? 'NADIR' : S.settings.mode;
+    C.phase = 'SLEW';
+    this.log('major', 'orbit', 'cont-on', `电推进连续推力开启：加速度 ${(C.acc * 1000).toFixed(2)} mm/s²，先对准推力方向`);
+  }
+
+  /** 平均轨道高度 km，扣除 J2 引起的每圈数公里短周期摆动 */
+  private meanAlt() {
+    const S = this.sat!;
+    const e = rvToElements(S.r, S.v);
+    if (!(e.a > 0) || e.e >= 1) return Infinity;
+    const rn = norm(S.r);
+    const s2 = Math.sin(e.i) ** 2;
+    const swing = this.cfg.env.j2 ? ((J2 * R_EARTH ** 2) / e.a) * ((e.a / rn) ** 3 * (1 - 3 * (S.r[2] / rn) ** 2) - (1 - 1.5 * s2) * (1 - e.e ** 2) ** -1.5) : 0;
+    return (e.a - swing - R_EARTH) / 1000;
+  }
+
+  private stopCont(why: string, restore = true) {
+    const S = this.sat!;
+    const C = S.cont;
+    if (!C?.on) return;
+    C.on = false;
+    C.phase = 'OFF';
+    this.log('info', 'orbit', 'cont-off', `${why}：累计 Δv ${C.dv.toFixed(2)} m/s，消耗推进剂 ${C.used.toFixed(2)} kg，当前轨道 ${fmtOrbit(rvToElements(S.r, S.v))}`);
+    if (!restore || this.maneuvers.some((m) => m.status === 'slewing' || m.status === 'burning')) return;
+    S.thrustDir = null;
+    S.settings.mode = C.prev;
+    S.ctrl.reset();
+    S.qRefPrev = null;
+  }
+
+  /** 推力轴对准 1.5° 以内才推进，偏差超过 5° 时暂停并重新对准。 */
+  private contExecutive() {
+    const S = this.sat!;
+    const C = S.cont;
+    if (!C?.on) return;
+    if (S.prop <= 0) return this.stopCont('推进剂耗尽，连续推力关闭');
+    if (C.stopAlt !== null && this.meanAlt() >= C.stopAlt === C.below) return this.stopCont(`平均高度到达 ${C.stopAlt.toFixed(0)} km，连续推力关闭`);
+    if (this.maneuvers.some((m) => m.status === 'slewing' || m.status === 'burning')) {
+      C.phase = 'WAIT';
+      return;
+    }
+    if (S.settings.mode !== 'THRUST') {
+      S.settings.mode = 'THRUST';
+      S.settings.autoSequence = false;
+      S.ctrl.reset();
+      S.qRefPrev = null;
+    }
+    const b = rtnBasis(S.r, S.v);
+    // 速度方向取瞬时速度，椭圆轨道上与当地水平方向不同。
+    S.thrustDir = unit(add(add(scale(b.R, C.axes[0]), scale(unit(S.v), C.axes[1])), scale(b.N, C.axes[2])));
+    const err = angleBetween(qRotate(S.q, [1, 0, 0]), S.thrustDir);
+    if (C.phase === 'FIRE' ? err > 5 * DEG : err > 1.5 * DEG) C.phase = 'SLEW';
+    else C.phase = 'FIRE';
+  }
+
   private restoreAfterBurn() {
     const S = this.sat!;
     S.burning = false;
@@ -2226,6 +2324,8 @@ export class MissionSim {
         spinSet: { rate: (S.settings.spin.rate * 60) / (2 * Math.PI), nutDamp: S.settings.spin.nutDamp },
         wheelH: [...S.h], wheelRpm: S.h.map((h) => ((h / sc.rw.J) * 60) / (2 * Math.PI)), wheelSat: S.wheelSat, hTotal: norm(hW),
         mtq: S.mtq, rcsOn: S.rcsOn, tauRcs: S.tauRcs, tauCtrl: scale(S.tauCtrl, 1000), tauGG: scale(S.tauGG, 1e6), tauAero: scale(S.tauAero, 1e6), tauSrp: scale(S.tauSrp, 1e6), tauMag: scale(S.tauMag, 1e6),
+        cont: S.cont ? { on: S.cont.on, phase: S.cont.phase, acc: S.cont.acc, axes: S.cont.axes, dv: S.cont.dv, used: S.cont.used, time: S.cont.time, stopAlt: S.cont.stopAlt, meanAlt: this.meanAlt() } : null,
+        forces: S.accel,
         fDrag: S.fDrag * 1000, fSrp: S.fSrp * 1000,
         mass: massProperties(sc, S.prop, S.deploy).mass, prop: S.prop, deploy: S.deploy, sada: S.sada * RAD,
         power: { gen: S.pGen, load: S.pLoad, soc: S.soc }, illum: S.illum, starTracker: S.stAvail, stHeads: S.stHeads, estimatorReady: !!S.mekf,

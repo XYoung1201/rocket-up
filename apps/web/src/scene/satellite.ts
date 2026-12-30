@@ -381,9 +381,27 @@ export class SatelliteModel extends Craft {
     this.jet.mesh.position.y = -0.615 * s;
     nozzle.add(this.jet.mesh);
     this.root.add(nozzle);
+    // 主喷管两侧各一台霍尔推力器，供连续推力使用。
+    const hall = new Hardware();
+    for (const side of [-1, 1]) {
+      const at: XYZ = [-x - 0.05 * s, 0, side * 0.44 * s];
+      hall.box(m.steel, at, [0.1 * s, 0.24 * s, 0.24 * s], 0, 0.02 * s);
+      const jet = new Exhaust(0.085 * s, 2.6 * s, '#3f8cff', '#cfeaff', 'hydrolox', 0.3 + side * 0.2);
+      jet.mesh.rotation.z = -Math.PI / 2;
+      jet.mesh.position.set(-x - 0.1 * s, 0, side * 0.44 * s);
+      this.root.add(jet.mesh);
+      this.ion.push(jet);
+    }
+    this.root.add(hall.build('霍尔推力器'));
     this.addRcs(this.root, bus, s, m);
     this.addWings(this.root, y, s, wingLen, wingW, m);
     this.addGuides();
+  }
+
+  private ion: Exhaust[] = [];
+  /** power 为 0..1 的电推进功率 */
+  setIon(power: number, t: number) {
+    for (const jet of this.ion) jet.update(power * 0.8, 1, t);
   }
 
   setThrust(burning: boolean, torque: Vec3 | null, t: number) {

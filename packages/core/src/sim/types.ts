@@ -93,7 +93,22 @@ export type Command =
   | { cmd: 'capsule'; action: 'return' | 'separate' | 'drogue' | 'main' | 'shield' | 'auto'; site?: string }
   /** 揽月：落月、月面起飞、中止 */
   | { cmd: 'lander'; action: 'land' | 'liftoff' | 'abort' }
+  /** 电推进连续推力：axes 为径向 / 速度 / 法向分量，stopAlt 为自动关机的平均高度 km（null 表示不限） */
+  | { cmd: 'thrust'; on: boolean; acc?: number; axes?: Vec3; stopAlt?: number | null }
   | { cmd: 'inject'; hp: number; ha: number; inc: number; raan?: number; argp?: number; nu?: number };
+
+export interface ContThrustSnap {
+  on: boolean;
+  /** SLEW 对准中，FIRE 推进中，WAIT 等待脉冲机动结束 */
+  phase: 'OFF' | 'SLEW' | 'FIRE' | 'WAIT';
+  acc: number; // m/s²
+  axes: Vec3;
+  dv: number; // 累计 m/s
+  used: number; // 累计推进剂 kg
+  time: number; // 累计推进时长 s
+  stopAlt: number | null;
+  meanAlt: number; // km
+}
 
 export type CapsulePhase = 'COAST' | 'ENTRY' | 'DROGUE' | 'MAIN' | 'LANDED' | 'SPLASHED' | 'FAILED';
 
@@ -326,6 +341,10 @@ export interface SatSnap {
   tauAero: Vec3;
   tauSrp: Vec3;
   tauMag: Vec3;
+  /** 电推进连续推力，从未使用时为 null */
+  cont: ContThrustSnap | null;
+  /** 各项加速度量级 m/s² */
+  forces: { grav: number; harmonics: number; third: number; drag: number; srp: number; thrust: number };
   fDrag: number; // mN
   fSrp: number;
   mass: number;

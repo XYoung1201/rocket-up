@@ -7,7 +7,7 @@ import { DEG, ecefToEci, ecefToGeodetic, eciToEcef, geodeticToEcef, norm } from 
 import { store, lerpV, slerpQ, hermiteR } from '../net';
 import { EarthSystem, cameraAltitude, planetOccludes, R as RE } from './earth';
 import { RocketModel } from './rocket';
-import type { Craft } from './satellite';
+import { SatelliteModel, type Craft } from './satellite';
 import { ShipLayer, buildCraft } from './ships';
 import { LaunchSite } from './pad';
 import { FlightCamera } from './camera';
@@ -372,6 +372,7 @@ export class World extends FlightCamera {
       sat.setWings(!S.reentry?.wings && !broken);
       sat.setDeploy(S.deploy, (S.sada * Math.PI) / 180);
       sat.setThrust(S.burning, S.rcsOn ? S.tauRcs : null, t);
+      if (sat instanceof SatelliteModel) sat.setIon(S.cont?.phase === 'FIRE' ? 0.5 + 0.5 * THREE.MathUtils.clamp((Math.log10(S.cont.acc) + 5) / 3.5, 0, 1) : 0, t);
       this.ships.pose(sat, S, a, b, f, focus, center, t, delta > 0 ? Math.min(dtReal, 0.1) : 0);
       sat.vectors.visible = this.opts.vectors && !clean;
       sat.axes.visible = this.opts.axes && !clean;

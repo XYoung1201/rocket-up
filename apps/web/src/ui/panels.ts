@@ -939,6 +939,118 @@ function orbitPanel(): Panel {
     }
   }
 
+  let tab: 'mnv' | 'cont' | 'force' = 'mnv';
+  let live: ((tm: Telemetry) => void) | null = null;
+  const thrust = { acc: 1e-3, axes: [0, 1, 0] as [number, number, number], stop: '' };
+
+  /** 电推进：方向和推力可在推进中实时调整 */
+  function contView() {
+    const C = store.tm?.sat?.cont;
+    if (C?.on) Object.assign(thrust, { acc: C.acc, axes: [...C.axes], stop: C.stopAlt === null ? '' : String(C.stopAlt) });
+    const send = (on: boolean) => store.command(on ? { cmd: 'thrust', on, acc: thrust.acc, axes: thrust.axes, stopAlt: thrust.stop === '' ? null : +thrust.stop } : { cmd: 'thrust', on });
+    const tune = () => store.tm?.sat?.cont?.on && send(true);
+    const DIRS: [string, string, [number, number, number]][] = [
+      ['up', '加速升轨', [0, 1, 0]],
+      ['down', '减速降轨', [0, -1, 0]],
+      ['out', '径向向外', [1, 0, 0]],
+      ['in', '径向向内', [-1, 0, 0]],
+      ['n', '法向 +H', [0, 0, 1]],
+      ['s', '法向 −H', [0, 0, -1]],
+    ];
+    const match = () => DIRS.find(([, , a]) => a.every((v, i) => v === thrust.axes[i]))?.[0] ?? null;
+    const sliders = h('div');
+    const draw = () =>
+      sliders.replaceChildren(
+        ...['径向 R', '速度 V', '法向 H'].map((label, i) =>
+          field(label, range(-1, 1, 0.05, thrust.axes[i], (v) => v.toFixed(2), (v) => {
+            thrust.axes[i] = v;
+            markChip(dirs, match());
+            tune();
+          })),
+        ),
+      );
+    const dirs = chips(DIRS.map(([id, label]): [string, string] => [id, label]), match(), (id) => {
+      thrust.axes = [...DIRS.find((d) => d[0] === id)![2]];
+      markChip(dirs, id);
+      draw();
+      tune();
+    });
+    draw();
+    const mass = store.tm!.sat!.mass;
+    const force = (a: number) => (a * mass < 1 ? f(a * mass * 1000, 0) + ' mN' : f(a * mass, 1) + ' N');
+    const stop = h('input', { type: 'number', min: 150, max: 400000, step: 'any', value: thrust.stop, placeholder: '不限' });
+    stop.addEventListener('change', () => {
+      if (!stop.reportValidity()) return;
+      thrust.stop = stop.value;
+      tune();
+    });
+    const kv = h('div', { class: 'kv-grid' });
+    const cells = ['状态', '平均高度', '累计 Δv', '已用推进剂', '推进时长', '指向误差'].map((k) => {
+      const b = h('b', { text: '—' });
+      kv.append(h('div', {}, h('span', { text: k }), b));
+      return b;
+    });
+    const go = h('button', { class: 'btn', onclick: () => send(!store.tm?.sat?.cont?.on) });
+    live = (tm) => {
+      const S = tm.sat!,
+        c = S.cont;
+      go.textContent = c?.on ? '关闭推力' : '开启推力';
+      go.classList.toggle('go', !c?.on);
+      go.classList.toggle('secondary', !!c?.on);
+      const text = c
+        ? [{ OFF: '已关闭', SLEW: '对准方向', FIRE: '推进中', WAIT: '等待机动' }[c.phase], f(c.meanAlt, 1) + ' km', f(c.dv, 2) + ' m/s', f(c.used, 2) + ' kg', fmtDur(c.time), f(S.attErrAngle, 2) + '°']
+        : ['未开启', '—', '—', '—', '—', f(S.attErrAngle, 2) + '°'];
+      cells.forEach((b, i) => b.textContent !== text[i] && (b.textContent = text[i]));
+    };
+    return [
+      group('推力方向', dirs, sliders),
+      group(
+        '推力大小',
+        field('加速度', range(-5, Math.log10(0.05), 0.01, Math.log10(thrust.acc), (v) => `${f(10 ** v * 1000, v < -3 ? 3 : 1)} mm/s² · ${force(10 ** v)}`, (v) => {
+          thrust.acc = 10 ** v;
+          tune();
+        })),
+        field('关机高度 km', stop),
+        h('div', { class: 'row' }, go),
+      ),
+      group('推进状态', kv),
+      note('电推进比冲 1800 s。推力很小，需要连续工作许多圈，轨道呈螺旋形缓慢变化，可配合加速时间观察。'),
+    ];
+  }
+
+  /** 对数刻度的受力对比，1e-12 到 10 m/s² */
+  function forceView() {
+    const env = store.config!.env;
+    const rows: [keyof NonNullable<Telemetry['sat']>['forces'], string, boolean][] = [
+      ['grav', '地球中心引力', true],
+      ['harmonics', '地球扁率等带谐项', env.j2],
+      ['third', '日月引力', env.thirdBody],
+      ['drag', '大气阻力', env.drag],
+      ['srp', '太阳光压', env.srp],
+      ['thrust', '发动机推力', true],
+    ];
+    const sup = (n: number) => String(n).replace(/[-\d]/g, (c) => (c === '-' ? '⁻' : '⁰¹²³⁴⁵⁶⁷⁸⁹'[+c]));
+    const sci = (v: number) => {
+      if (!(v > 1e-15)) return '0';
+      if (v >= 0.01) return f(v, 3);
+      const e = Math.floor(Math.log10(v));
+      return `${f(v / 10 ** e, 2)}×10${sup(e)}`;
+    };
+    const bars = rows.map(([key, label, on]) => {
+      const fill = h('i');
+      const value = h('b');
+      return { key, on, fill, value, el: h('div', { class: 'force' + (on ? '' : ' off') }, h('span', { text: label }), value, h('div', { class: 'force-bar' }, fill)) };
+    });
+    live = (tm) => {
+      for (const b of bars) {
+        const v = tm.sat!.forces[b.key];
+        b.value.textContent = b.on ? sci(v) + ' m/s²' : '未计入';
+        b.fill.style.width = (v > 1e-12 ? Math.min(100, ((Math.log10(v) + 12) / 13) * 100) : 0).toFixed(1) + '%';
+      }
+    };
+    return [group('当前加速度', ...bars.map((b) => b.el)), note('横条为对数刻度，每格相差 10 倍。近地轨道上扁率摄动约为中心引力的千分之一，阻力随高度迅速减小，高轨上日月引力与光压成为主要摄动。各项可在「显示与环境设置」中开关。')];
+  }
+
   const ST: Record<string, string> = {
     planned: '已计划',
     slewing: '姿态调整',
@@ -988,11 +1100,22 @@ function orbitPanel(): Panel {
       const showForm = () => form.replaceChildren(params());
       showForm();
       list = h('div');
+      live = null;
+      const tabs = seg([['mnv', '变轨机动'], ...(shipKind() ? [] : [['cont', '连续推力']]), ['force', '受力分析']] as [typeof tab, string][], tab, (v) => {
+        tab = v;
+        host.replaceWith(this.render());
+      });
+      const host = h('div', {}, tabs);
+      if (tab === 'cont' && shipKind()) tab = 'mnv';
+      if (tab !== 'mnv') {
+        host.append(...(tab === 'cont' ? contView() : forceView()));
+        live = live as ((tm: Telemetry) => void) | null;
+        live?.(store.tm);
+        return host;
+      }
       const go = h('button', { class: 'btn go', text: '加入机动队列' });
       go.addEventListener('click', () => store.command({ cmd: 'maneuver', req: request() }));
-      return h(
-        'div',
-        {},
+      host.append(
         group('机动类型'),
         chips(
           [
@@ -1016,9 +1139,11 @@ function orbitPanel(): Panel {
         group('机动队列'),
         list,
       );
+      return host;
     },
     update(tm) {
       if (!tm.sat) return;
+      if (tab !== 'mnv') return live?.(tm);
       renderList(tm);
       const est = estimate().text;
       if (preview.innerHTML !== est) preview.innerHTML = est;
