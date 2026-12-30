@@ -8,7 +8,7 @@
  *   · 太阳翼展开改变惯量，按角动量守恒重新分配角速度
  */
 import {
-  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON,
+  MU_EARTH, R_EARTH, OMEGA_EARTH, G0, AU, SOLAR_FLUX_1AU, R_MOON, MU_MOON,
 } from '../constants';
 import {
   Quat, Vec3, Mat3, add, addScaled, clamp, cross, dot, norm, scale, sub, unit, neg, mulMV, inv3, DEG, RAD,
@@ -23,14 +23,16 @@ import { elementsToRv, rvToElements, timeToTrueAnomaly } from '../orbit/elements
 import { planLunarTransfer, planEscape, lunarCorrection, PLANETS, type PlanetId } from '../orbit/transfer';
 import { RecoveryFlight, planRecoveryFlight, recoveryReserveKg, standbyRecoverySnapshot, type RecoveryInit } from './recovery';
 import { LauncherSpec, buildLauncherSpec, dragCoefficient, LAUNCH_SITES, FUELS } from '../vehicle/launcher';
-import { massProperties, wheelAxes, facets, SatelliteConfig } from '../vehicle/spacecraft';
+import { CapsuleReturn, planReturn } from './capsule';
+import { LunarFlight } from './lunar';
+import { capsuleConfig, landerConfig, massProperties, wheelAxes, facets, SatelliteConfig } from '../vehicle/spacecraft';
 import { ClosedLoopGuidance, BurnSegment, launchAzimuth, insertionTarget } from '../vehicle/guidance';
 import {
   AdcsSettings, AttitudeController, defaultAdcsSettings, referenceAttitude, allocateWheels, desatDipole, bdotDipole, ATT_MODE_NAMES, AttMode, cmgMomentum, cmgSteer,
 } from '../attitude/adcs';
 import { gravityGradientTorque, aeroForceTorque, srpForceTorque, magneticTorque } from '../attitude/disturbance';
 import { Mekf, GyroModel } from '../attitude/estimation';
-import type { CompanionSpec, TransferKind, RecoveryInfo, RecoveryMilestone, SequenceStep,
+import type { ReturnSnap, CompanionSpec, TransferKind, RecoveryInfo, RecoveryMilestone, SequenceStep,
   MissionConfig, Phase, SimEvent, EventLevel, EventDomain, Telemetry, RocketSnap, SatSnap, DebrisSnap, StationSnap, ManeuverPlan, ManeuverRequest, Command, VehicleGeometry,
 } from './types';
 
@@ -215,7 +217,7 @@ export class MissionSim {
       fairing: { length: s.fairing.length, diameter: s.fairing.diameter },
       recovery: s.recovery,
       livery: this.cfg.launcher.livery ?? 'classic',
-      satellite: { bus: sc.bus, wingLength: sc.wing.length, wingWidth: sc.wing.width, wingCount: sc.wing.count },
+      satellite: { kind: sc.kind ?? 'satellite', bus: sc.bus, wingLength: sc.wing.length, wingWidth: sc.wing.width, wingCount: sc.wing.count },
     };
   }
 
@@ -299,6 +301,18 @@ export class MissionSim {
       case 'pilot':
         this.pilotCommand(c);
         break;
+      case 'moon-orbit':
+        this.injectMoon(c.alt);
+        break;
+      case 'capsule':
+        this.capsuleCommand(c);
+        break;
+      case 'lander': {
+        const L = this.lunar;
+        const why = !L ? '着陆器还没有到达月球' : c.action === 'land' ? L.descend() : c.action === 'liftoff' ? L.liftoff() : L.abort();
+        if (why) this.log('warn', 'orbit', 'lander', why);
+        break;
+      }
       case 'inject':
         this.injectOrbit(c);
         break;
@@ -481,6 +495,13 @@ export class MissionSim {
     if (this.sat?.rcsOn || this.sat?.deploying) dt = Math.min(dt, 0.1);
     if (this.sat && this.sat.settings.mode === 'DETUMBLE') dt = Math.min(dt, 0.25);
     if (this.sat?.reentry) dt = Math.min(dt, 0.2);
+    // 返回舱和登月舱在模块内部自行细分步长。
+    if (this.capsule) return this.capsule.done ? (warp > 3 ? 1 : 0.1) : 0.1;
+    if (this.lunar) {
+      if (this.lunar.guided) return this.lunar.phase === 'LANDED' ? (warp > 40 ? 10 : 0.1) : 0.1;
+      const next = this.lunar.snapshotNext();
+      if (next !== null && next - this.t < 260) return 0.1;
+    }
     if (this.sat && (this.sat.settings.mode === 'SPIN' || (this.sat.settings.actuator === 'CMG' && this.sat.attErrAngle > 0.5 * DEG))) dt = Math.min(dt, 0.1);
     if (this.sat && this.sat.settings.mode !== 'DETUMBLE' && this.sat.attErrAngle > 5 * DEG) dt = Math.min(dt, 0.5);
     // 地月 / 逃逸巡航段远离地球，引力梯度弱，放宽步长以支持数天量级的时间加速。
@@ -949,7 +970,7 @@ export class MissionSim {
     const X = this.xfer!;
     const S = this.sat!;
     X.flags.add(name === 'TCM-1' ? 'tcm1' : 'tcm2');
-    const res = lunarCorrection(S.r, S.v, this.jd);
+    const res = lunarCorrection(S.r, S.v, this.jd, this.cfg.satellite.kind === 'lanyue' ? 110e3 : undefined);
     const sc = this.cfg.satellite;
     let dv = res.dv;
     let mag = norm(dv);
@@ -1010,6 +1031,10 @@ export class MissionSim {
   private transferWatch() {
     const X = this.xfer;
     if (!X || (X.stage !== 'cruise' && X.stage !== 'done')) return;
+    if (this.lunar) {
+      X.minMoon = Math.min(X.minMoon, norm(this.lunar.r) / 1000);
+      return;
+    }
     const r = this.sat ? this.sat.r : this.rocket.r;
     if (X.kind === 'moon' && X.stage === 'cruise' && this.sat && !this.sat.burning) {
       if (!X.flags.has('tcm1') && this.t > this.orbitAchievedT + 3 * 3600) this.tcm('TCM-1');
@@ -1022,6 +1047,10 @@ export class MissionSim {
         X.flags.add('soi');
         this.log('success', 'orbit', 'lunar', `月球交会！航天器距月心 ${d.toFixed(0)} km，进入月球引力影响范围`);
         this.result = { status: 'success', text: `地月转移成功：距月心 ${d.toFixed(0)} km，正在接近月球` };
+        if (this.cfg.satellite.kind === 'lanyue' && this.sat) {
+          this.enterLunar();
+          return;
+        }
       }
       if (d < R_MOON / 1000 && !X.flags.has('impact')) {
         X.flags.add('impact');
@@ -1272,9 +1301,201 @@ export class MissionSim {
     this.log('info', 'attitude', 'deploy', '太阳翼解锁，开始展开（惯量随展开增大，角动量守恒）');
   }
 
-  private satStep(dt: number) {
+  capsule: CapsuleReturn | null = null;
+  lunar: LunarFlight | null = null;
+  private returning: ReturnSnap | null = null;
+
+  /** 当前在飞部分的构型：分离服务舱 / 推进舱后质量与外形随之改变 */
+  private activeConfig(): SatelliteConfig {
+    const sc = this.cfg.satellite;
+    if (this.capsule) return capsuleConfig(sc, this.capsule.shield);
+    if (this.lunar?.separated) return landerConfig(sc);
+    return sc;
+  }
+
+  private emitShip = (e: { key: string; level: EventLevel; text: string }) => {
+    this.log(e.level, 'orbit', e.key, e.text);
+    if (e.level === 'success' || e.level === 'fail') this.result = { status: e.level === 'success' ? 'success' : 'failed', text: e.text };
+  };
+
+  /** 服务舱分离：返回舱改由再入模块推进，服务舱留在原弹道上 */
+  private separateCapsule() {
     const S = this.sat!;
     const sc = this.cfg.satellite;
+    const c = sc.capsule!;
+    const x = qRotate(S.q, [1, 0, 0]);
+    const svc = sc.dryMass - c.dryMass + Math.max(0, S.prop - c.propellant);
+    const cap = Math.min(S.prop, c.propellant);
+    const push = 1.6;
+    const total = svc + c.dryMass + cap;
+    this.capsule = new CapsuleReturn({
+      t: this.t, r: S.r, v: addScaled(S.v, x, (push * svc) / total), q: S.q, dryMass: c.dryMass, shieldMass: c.heatshield, prop: cap, densityScale: this.cfg.env.densityScale,
+      service: { r: S.r, v: addScaled(S.v, x, (-push * (c.dryMass + cap)) / total), q: S.q, w: [0.004, 0.03, 0.05], mass: svc, deploy: S.deploy },
+    }, this.emitShip);
+    this.capsule.thetaAt = (t) => this.theta(t);
+    if (this.returning) this.capsule.target = RETURN_SITES.find((s) => s.id === this.returning!.site) ?? null;
+    S.prop = cap;
+    S.burning = false;
+    S.deploying = false;
+    S.reentry = undefined;
+    S.rcsOn = false;
+    S.w = [0, 0, 0];
+    for (const m of this.maneuvers) if (m.status !== 'done') m.status = 'aborted';
+    this.log('major', 'orbit', 'cap-sep', `服务舱分离（高度 ${((norm(S.r) - R_EARTH) / 1000).toFixed(0)} km），返回舱调整到大底迎风姿态`);
+  }
+
+  private capsuleCommand(c: Extract<Command, { cmd: 'capsule' }>) {
+    const S = this.sat;
+    if (!S || this.cfg.satellite.kind !== 'mengzhou') return this.log('warn', 'orbit', 'capsule', '当前任务没有在轨的梦舟飞船');
+    const C = this.capsule;
+    if (c.action === 'return') {
+      if (C) return;
+      const site = RETURN_SITES.find((s) => s.id === c.site) ?? RETURN_SITES[0];
+      if (S.settings.mode === 'DETUMBLE' || S.settings.mode === 'OFF') return this.log('warn', 'orbit', 'return', '飞船还没有建立三轴稳定，稍后再启动返回');
+      const cap = this.cfg.satellite.capsule!;
+      for (const m of this.maneuvers) if (m.status === 'planned' || m.status === 'slewing') m.status = 'aborted';
+      const p = planReturn({
+        t: this.t, r: S.r, v: S.v, mass: this.cfg.satellite.dryMass + S.prop, thrust: this.cfg.satellite.engine.thrust, isp: this.cfg.satellite.engine.isp,
+        capsule: { dryMass: cap.dryMass, prop: cap.propellant, shieldMass: cap.heatshield }, densityScale: this.cfg.env.densityScale, thetaAt: (t) => this.theta(t), target: site,
+      });
+      if (!p) return this.log('warn', 'orbit', 'return', '当前轨道过高，无法直接规划返回，请先降低轨道');
+      this.maneuvers.push({ id: this.manId++, label: `离轨制动（返回${site.name}）`, tIgn: p.tIgn, dvRtn: [0, p.dv, 0], dv: Math.abs(p.dv), duration: p.duration, status: 'planned', delivered: 0 });
+      this.returning = { site: site.id, tIgn: p.tIgn, tLand: p.tLand, missKm: p.missKm, dv: Math.abs(p.dv) };
+      this.log('major', 'orbit', 'return', `返回程序启动：${((p.tIgn - this.t) / 60).toFixed(0)} min 后离轨制动 ${Math.abs(p.dv).toFixed(0)} m/s，预计落点距${site.name} ${p.missKm.toFixed(0)} km`);
+      return;
+    }
+    if (c.action === 'separate') {
+      if (!C) this.separateCapsule();
+      return;
+    }
+    if (!C) return this.log('warn', 'orbit', 'capsule', '请先分离服务舱');
+    if (c.action === 'drogue') C.openDrogue(true);
+    else if (c.action === 'main') C.openMain(true);
+    else if (c.action === 'shield') C.dropShield();
+    else if (c.action === 'auto') C.auto = !C.auto;
+  }
+
+  private capsuleStep(dt: number) {
+    const S = this.sat!, C = this.capsule!;
+    C.step(dt, this.theta());
+    S.r = C.r;
+    S.v = C.v;
+    S.q = C.q;
+    S.qRef = C.q;
+    S.attErrAngle = 0;
+    S.fDrag = C.decel * C.mass * G0;
+    if (C.phase === 'FAILED' && this.phase !== 'FAILED') {
+      this.phase = 'FAILED';
+      this.breakup = { kind: 'satellite', t: this.t, lat: C.lat, lon: C.lon, alt: 0, peakHeat: C.peakHeat / 1e3, peakG: C.peakG, duration: C.t - C.t0, speed: C.touchdown };
+      this.sat = null;
+    }
+  }
+
+  /** 进入月球附近：平动切换到月心系 */
+  private enterLunar() {
+    const S = this.sat!;
+    const l = this.cfg.satellite.lander!;
+    const sc = this.cfg.satellite;
+    this.lunar = new LunarFlight(this.t, (t) => jdFromUnixMs(this.cfg.launchEpochMs + t * 1000), this.toMoon(S.r, S.v, S.q), {
+      dry: l.dryMass, prop: Math.min(S.prop, l.propellant), stageDry: sc.dryMass - l.dryMass, stageProp: Math.max(0, S.prop - l.propellant),
+      stageThrust: sc.engine.thrust, stageIsp: sc.engine.isp, thrust: l.thrust, isp: l.isp,
+    }, this.emitShip);
+  }
+
+  private moonState(t: number): { r: Vec3; v: Vec3 } {
+    const jd = jdFromUnixMs(this.cfg.launchEpochMs + t * 1000);
+    const h = 30 / 86400;
+    return { r: moonPosition(jd), v: scale(sub(moonPosition(jd + h), moonPosition(jd - h)), 1 / 60) };
+  }
+  private toMoon(r: Vec3, v: Vec3, q: Quat) {
+    const m = this.moonState(this.t);
+    return { r: sub(r, m.r), v: sub(v, m.v), q };
+  }
+
+  private lunarStep(dt: number, thrust: Vec3 = [0, 0, 0]) {
+    const S = this.sat!, L = this.lunar!;
+    const guided = L.guided;
+    L.veh.prop = Math.min(L.veh.prop, S.prop);
+    if (!L.separated) L.veh.stageProp = Math.max(0, S.prop - L.veh.prop);
+    L.step(dt, thrust);
+    const m = this.moonState(L.t);
+    S.r = add(L.r, m.r);
+    S.v = add(L.v, m.v);
+    S.prop = L.veh.prop + (L.separated ? 0 : L.veh.stageProp);
+    if (guided) {
+      S.q = L.q;
+      S.qRef = L.q;
+      S.w = [0, 0, 0];
+      S.attErrAngle = 0;
+      S.qRefPrev = null;
+      S.rcsOn = false;
+      S.burning = L.burning;
+      S.dvBurn = L.dvUsed;
+      if (S.mekf) S.mekf.q = L.q;
+    } else L.q = S.q;
+    if (!L.guided && guided) {
+      S.burning = false;
+      S.settings.mode = 'NADIR';
+      S.ctrl.reset();
+      if (this.xfer) this.xfer.stage = 'done';
+    }
+    if (L.phase === 'FAILED' && this.phase !== 'FAILED') {
+      this.phase = 'FAILED';
+      this.breakup = { kind: 'satellite', t: this.t, lat: L.landing?.lat ?? 0, lon: L.landing?.lon ?? 0, alt: 0, peakHeat: 0, peakG: 0, duration: 0, speed: L.touchdown };
+    }
+  }
+
+  /** 跳过发射与奔月，直接从环月圆轨道开始 */
+  private injectMoon(altKm: number) {
+    if (this.phase !== 'PRELAUNCH') return;
+    if (this.cfg.satellite.kind !== 'lanyue') return this.log('warn', 'orbit', 'inject', '环月轨道需要先选择揽月着陆器');
+    this.t = 0;
+    this.updateEphemeris();
+    const m = this.moonState(0);
+    const alt = clamp(altKm, 30, 300) * 1000;
+    const rn = R_MOON + alt;
+    // 轨道面接近白道面，光照与地球方位都随真实日期变化
+    const N = unit(add(unit(cross(m.r, m.v)), [0.1, 0.05, 0]));
+    const X = unit(cross(N, unit(this.sunCache.sun)));
+    const r = scale(X, rn), v = scale(cross(N, X), Math.sqrt(MU_MOON / rn));
+    const R = this.rocket;
+    R.r = add(r, m.r);
+    R.v = add(v, m.v);
+    R.liftoff = true;
+    R.engineOn = false;
+    R.throttle = R.thrust = 0;
+    R.boosters = R.boostersBurning = R.fairing = false;
+    R.stage = this.spec.stages.length - 1;
+    R.q = lookQuat(v, scale(X, -1));
+    this.orbitAchievedT = 0;
+    this.separatePayload();
+    this.debris = [];
+    const S = this.sat!;
+    S.r = R.r;
+    S.v = R.v;
+    S.w = [0, 0, 0];
+    S.deploy = 1;
+    S.settings.mode = 'NADIR';
+    S.settings.autoSequence = false;
+    // 近月制动已消耗的推进剂
+    S.prop -= 6100;
+    this.enterLunar();
+    this.lunar!.phase = 'ORBIT';
+    this.result = { status: 'success', text: `已进入 ${(alt / 1000).toFixed(0)} km 环月轨道` };
+    this.log('major', 'orbit', 'moon-orbit', `直接从 ${(alt / 1000).toFixed(0)} km 环月圆轨道开始，可以启动落月程序`);
+  }
+
+  private satStep(dt: number) {
+    const S = this.sat!;
+    if (this.capsule) return this.capsuleStep(dt);
+    if (this.cfg.satellite.kind === 'mengzhou' && this.returning && norm(S.r) - R_EARTH < 140e3 && dot(S.r, S.v) < 0) {
+      this.separateCapsule();
+      return this.capsuleStep(dt);
+    }
+    if (this.lunar?.guided) return this.lunarStep(dt);
+    const sc = this.activeConfig();
+    // 月球附近的对地、轨道参考均以月心为基准
+    const local = this.lunar ? { r: this.lunar.r, v: this.lunar.v } : { r: S.r, v: S.v };
     const env = this.cfg.env;
     const th = this.theta();
     const { sun, moon } = this.sunCache;
@@ -1362,7 +1583,7 @@ export class MissionSim {
     const wK: Vec3 = useEst ? S.mekf!.wEst : S.w;
     const station = st.target;
     const tgtEci = ecefToEci(geodeticToEcef(station.lat, station.lon, 0), th);
-    const ctx = { r: S.r, v: S.v, sunDir, targetEci: tgtEci, thrustDir: S.thrustDir };
+    const ctx = { r: local.r, v: local.v, sunDir, targetEci: tgtEci, thrustDir: S.thrustDir };
     const hWheel: Vec3 = [0, 0, 0];
     for (let i = 0; i < S.axes.length; i++) {
       hWheel[0] += S.axes[i][0] * S.h[i]; hWheel[1] += S.axes[i][1] * S.h[i]; hWheel[2] += S.axes[i][2] * S.h[i];
@@ -1488,22 +1709,24 @@ export class MissionSim {
       S.qRefPrev = qRef;
       S.qRef = qRef;
       // 变轨点火期间由推力器承担姿控（主发动机偏心力矩远超飞轮能力），带宽提升并启用积分
-      const useCmg = st.actuator === 'CMG' && !S.burning;
+      // 十吨以上的飞船大角度调姿所需角动量超出飞轮容量，对准推力方向时同样改用推力器。
+      const jets = S.burning || (!!sc.kind && sc.kind !== 'satellite' && st.mode === 'THRUST');
+      const useCmg = st.actuator === 'CMG' && !jets;
       const cmgTauMax = C.h0 * 0.8;
       // CMG 力矩能力约为飞轮的数十倍：允许更快的机动角速度与更高带宽
-      const stEff = S.burning
+      const stEff = jets
         ? { ...st, bandwidth: Math.max(st.bandwidth, 0.45), damping: 0.8, law: 'PID' as const }
         : useCmg
           ? { ...st, bandwidth: Math.max(st.bandwidth, 0.3), maxSlewRate: Math.max(st.maxSlewRate, 3 * DEG) }
           : st;
-      const out = S.ctrl.compute(stEff, I, qK, wK, hAct, qRef, wRef, dt, S.burning ? rcsMax : useCmg ? cmgTauMax : sc.rw.tauMax);
+      const out = S.ctrl.compute(stEff, I, qK, wK, hAct, qRef, wRef, dt, jets ? rcsMax : useCmg ? cmgTauMax : sc.rw.tauMax);
       // 真值误差（显示用）
       const qeT = qMul(qConj(qRef), S.q);
       S.attErrAngle = qAngle(qeT);
       const vn = Math.hypot(qeT[0], qeT[1], qeT[2]);
       S.attErr = vn > 1e-12 ? scale([qeT[0], qeT[1], qeT[2]], ((qeT[3] < 0 ? -1 : 1) * S.attErrAngle) / vn) : [0, 0, 0];
       S.rateErr = out.rateErr;
-      if (S.burning) {
+      if (jets) {
         tauRcs = out.tauCmd.map((x) => clamp(x, -rcsMax, rcsMax)) as Vec3;
         rcsOn = true;
       } else if (useCmg) {
@@ -1578,6 +1801,7 @@ export class MissionSim {
     const s4 = stateAdd(S, k3, dt);
     const k4 = deriv(s4.r, s4.v, s4.q, s4.w, s4.h);
     const c = dt / 6;
+    const before = { r: S.r, v: S.v };
     // 已发布的遥测仍引用上一步的向量。先复制，再累加，避免缓存帧里的卫星
     // 提前一个积分步移动，导致同帧的末级在近景中偏离数百米。
     S.r = [...S.r]; S.v = [...S.v]; S.w = [...S.w];
@@ -1592,6 +1816,10 @@ export class MissionSim {
     if (C.ddot.some((x) => x !== 0)) C.delta = C.delta.map((d, i) => d + C.ddot[i] * dt);
     for (let i = 0; i < nW; i++) S.h[i] = clamp(S.h[i] + c * (k1.dh[i] + 2 * k2.dh[i] + 2 * k3.dh[i] + k4.dh[i]), -sc.rw.hMax * 1.02, sc.rw.hMax * 1.02);
     if (S.mekf) S.mekf.propagate(wMeas, dt);
+    if (this.lunar) {
+      S.r = before.r;
+      S.v = before.v;
+    }
     if (mdotRcs > 0) S.prop = Math.max(0, S.prop - mdotRcs * dt);
     if (mdot > 0) {
       S.prop = Math.max(0, S.prop - mdot * dt);
@@ -1599,6 +1827,7 @@ export class MissionSim {
       if (S.prop <= 0) this.log('fail', 'orbit', 'prop', '卫星推进剂耗尽');
     }
 
+    if (this.lunar) this.lunarStep(dt, scale(fNonGravI, 1 / m));
     // ---- 太阳翼驱动（SADA）----
     let sadaCmd = 0;
     if (S.deploy >= 1 && st.mode !== 'SUN' && st.mode !== 'DETUMBLE' && st.mode !== 'SPIN') sadaCmd = Math.atan2(-sunB[0], -sunB[2]);
@@ -1624,6 +1853,7 @@ export class MissionSim {
 
   /** 再入：120 km 以下记录气动加热与过载，约 78 km 结构解体。 */
   private reentryStep(S: Sat, alt: number, rho: number, mass: number) {
+    if (this.sat !== S) return;
     if (alt > 120e3 && !S.reentry) return;
     const vRel = norm(airRelativeVelocity(S.r, S.v));
     // Sutton–Graves 驻点热流，等效鼻锥半径 1 m。
@@ -1971,7 +2201,7 @@ export class MissionSim {
     let sat: SatSnap | null = null;
     const S = this.sat;
     if (S) {
-      const sc = this.cfg.satellite;
+      const sc = this.activeConfig();
       const g = eciToGeodetic(S.r, th);
       const el = rvToElements(S.r, S.v);
       const sunRel = sub(this.sunCache.sun, S.r);
@@ -2017,6 +2247,9 @@ export class MissionSim {
       pilot: { on: this.pilot.on, input: this.pilot.input, throttle: this.pilot.throttle },
       breakup: this.breakup,
       transfer: this.transferSnap(),
+      capsule: this.capsule?.snapshot() ?? null,
+      lunar: this.lunar?.snapshot() ?? null,
+      returning: this.returning,
       recovery: this.recovery ? this.recovery.snapshot(th) : this.spec.recovery && this.recoverySite && R.payload ? standbyRecoverySnapshot(this.spec.recovery, this.recoverySite) : null,
       companions: this.companions.map((c) => {
         const g = eciToGeodetic(c.r, th);
@@ -2250,6 +2483,20 @@ function stateAdd(S: { r: Vec3; v: Vec3; q: Quat; w: Vec3; h: number[] }, k: { d
     w: addScaled(S.w, k.dw, h),
     h: S.h.map((x, i) => x + k.dh[i] * h),
   };
+}
+
+/** 梦舟返回着陆区 */
+export const RETURN_SITES = [
+  { id: 'dongfeng', name: '东风着陆场', lat: 41.3, lon: 100.2 },
+  { id: 'siziwang', name: '四子王旗着陆场', lat: 41.4, lon: 111.4 },
+  { id: 'sea', name: '南海回收海域', lat: 17.2, lon: 112.8 },
+];
+
+/** 本体 +X 沿 dir、+Z 尽量沿 down 的姿态 */
+function lookQuat(dir: Vec3, down: Vec3): Quat {
+  const x = unit(dir);
+  const z = unit(sub(down, scale(x, dot(down, x))));
+  return qFromBasis(x, cross(z, x), z);
 }
 
 export function fmtOrbit(el: { hp: number; ha: number; i: number }) {

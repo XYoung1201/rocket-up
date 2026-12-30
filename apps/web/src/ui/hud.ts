@@ -7,6 +7,7 @@ import { lvlhMatrix, qToMat, qFromMat, qToEuler321, transpose, mulMM, RAD, ATT_M
 import { store } from '../net';
 import { h, kvGrid, bar, f, fmtDur } from './dom';
 import { recoveryPhase } from './status';
+import { shipPhase } from './ship';
 
 type Tab = { id: string; label: string; el: HTMLElement; update: (tm: Telemetry) => void };
 
@@ -19,7 +20,7 @@ export class TelemetryCard {
   private remembered: Record<string, string> = {};
 
   update(tm: Telemetry) {
-    const key = (tm.sat ? 'orbit' : 'ascent') + (tm.recovery?.active ? '+' : '');
+    const key = (tm.sat ? 'orbit' : 'ascent') + (tm.capsule ? 'C' : tm.lunar ? 'L' : '') + (tm.recovery?.active ? '+' : '');
     if (key !== this.groupKey) this.buildGroup(key);
     this.tabs.find((t) => t.id === this.cur)?.update(tm);
   }
@@ -27,7 +28,11 @@ export class TelemetryCard {
   private buildGroup(key: string) {
     this.groupKey = key;
     this.tabs =
-      key.startsWith('orbit') ? [tabOrbit(), tabAttitude(), tabActuators(), tabPower()] : [tabFlight(), tabProp(), tabGuidance()];
+      key.startsWith('orbitC')
+        ? [tabCapsule()]
+        : key.startsWith('orbitL')
+          ? [tabLunar(), tabAttitude(), tabPower()]
+          : key.startsWith('orbit') ? [tabOrbit(), tabAttitude(), tabActuators(), tabPower()] : [tabFlight(), tabProp(), tabGuidance()];
     if (key.endsWith('+')) this.tabs.push(tabCore());
     const keep = this.tabs.some((t) => t.id === this.cur) ? this.cur : undefined;
     this.tabsEl.innerHTML = '';
@@ -195,6 +200,84 @@ function tabGuidance(): Tab {
 }
 
 /** 芯一级回收：阶段、离地高度、落点距离、推进剂与活动部件状态。 */
+/* ---------------- 梦舟返回舱与揽月 ---------------- */
+function tabCapsule(): Tab {
+  const kv = kvGrid([
+    { k: 'phase', label: '返回阶段' },
+    { k: 'alt', label: '离地高度', unit: 'km' },
+    { k: 'v', label: '相对速度', unit: 'm/s' },
+    { k: 'vd', label: '下降速度', unit: 'm/s' },
+    { k: 'g', label: '过载', unit: 'g' },
+    { k: 'pg', label: '最大过载', unit: 'g' },
+    { k: 'q', label: '驻点热流', unit: 'kW/m²' },
+    { k: 'pq', label: '峰值热流', unit: 'kW/m²' },
+    { k: 'bank', label: '侧倾角', unit: '°' },
+    { k: 'miss', label: '距目标点', unit: 'km' },
+    { k: 'll', label: '星下点', wide: true },
+  ]);
+  const drogue = bar(),
+    main = bar();
+  return {
+    id: 'capsule',
+    label: '返回舱',
+    el: h('div', {}, kv.el, h('div', { class: 'sub', text: '降落伞' }), drogue.el, main.el),
+    update(tm) {
+      const C = tm.capsule;
+      if (!C) return;
+      kv.set('phase', shipPhase(tm) ?? '', C.sinceLanding ? 'good' : '');
+      kv.set('alt', f(C.alt / 1000, 2));
+      kv.set('v', f(C.speed, 1));
+      kv.set('vd', f(C.vDown, 1));
+      kv.set('g', f(C.decel, 2), C.decel > 6 ? 'bad' : '');
+      kv.set('pg', f(C.peakG, 2));
+      kv.set('q', f(C.heat, 0));
+      kv.set('pq', f(C.peakHeat, 0));
+      kv.set('bank', f(C.bank, 0));
+      kv.set('miss', C.missKm === null ? '—' : f(C.missKm, 1));
+      kv.set('ll', `${f(Math.abs(C.lat), 3)}°${C.lat >= 0 ? 'N' : 'S'}  ${f(Math.abs(C.lon), 3)}°${C.lon >= 0 ? 'E' : 'W'}`);
+      drogue.set(C.drogue, '引导伞', f(C.drogue * 100, 0) + '%');
+      main.set(C.main, '主伞', f(C.main * 100, 0) + '%');
+    },
+  };
+}
+
+function tabLunar(): Tab {
+  const kv = kvGrid([
+    { k: 'phase', label: '飞行阶段' },
+    { k: 'alt', label: '月面高度', unit: 'km' },
+    { k: 'vv', label: '垂直速度', unit: 'm/s' },
+    { k: 'vh', label: '水平速度', unit: 'm/s' },
+    { k: 'hp', label: '近月点', unit: 'km' },
+    { k: 'ha', label: '远月点', unit: 'km' },
+    { k: 'a', label: '推力加速度', unit: 'm/s²' },
+    { k: 'dv', label: '已用 Δv', unit: 'm/s' },
+    { k: 'sun', label: '太阳高度角', unit: '°' },
+    { k: 'll', label: '月面位置', wide: true },
+  ]);
+  const thr = bar('hot');
+  return {
+    id: 'lunar',
+    label: '着陆器',
+    el: h('div', {}, kv.el, h('div', { class: 'sub', text: '主发动机' }), thr.el),
+    update(tm) {
+      const L = tm.lunar;
+      if (!L) return;
+      const bound = L.ha > 0 && L.ha < 1e8 && L.phase !== 'LANDED';
+      kv.set('phase', shipPhase(tm) ?? '', L.phase === 'LANDED' ? 'good' : '');
+      kv.set('alt', f(L.alt / 1000, 3));
+      kv.set('vv', f(L.vVert, 2));
+      kv.set('vh', f(L.vHoriz, 2));
+      kv.set('hp', bound ? f(L.hp / 1000, 1) : '—');
+      kv.set('ha', bound ? f(L.ha / 1000, 1) : '—');
+      kv.set('a', f(L.accel, 2));
+      kv.set('dv', f(L.dvUsed, 0));
+      kv.set('sun', f(L.sunEl, 1));
+      kv.set('ll', `${f(Math.abs(L.lat), 3)}°${L.lat >= 0 ? 'N' : 'S'}  ${f(Math.abs(L.lon), 3)}°${L.lon >= 0 ? 'E' : 'W'}`);
+      thr.set(L.throttle, `推力 ${f(L.throttle * 100, 0)}%`, `登月舱推进剂 ${f(L.prop, 0)} kg`);
+    },
+  };
+}
+
 function tabCore(): Tab {
   const kv = kvGrid([
     { k: 'phase', label: '回收阶段' },

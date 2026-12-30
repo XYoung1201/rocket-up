@@ -192,7 +192,8 @@ function lunarMiss(r: Vec3, v: Vec3, jd0: number, tMax: number): { miss: number;
     const dv = sub(rr, m);
     const d = norm(dv);
     if (d < miss) (miss = d), (tMin = t), (rel = dv);
-    if (d < R_MOON) break;
+    // 预测轨迹穿过月面时继续外推到月心附近，修正量才有可用的梯度。
+    if (d < R_MOON * 0.15) break;
     // 离开最近点足够远就停止。
     if (miss < 1.5e8 && d > miss * 1.6 && t > tMin) break;
     // 步长随离月距离与离地距离自适应。
@@ -227,7 +228,7 @@ export function lunarCorrection(r: Vec3, v: Vec3, jd: number, aimAlt = 300e3, ho
   const goal = scale(unit(base.rel), aim);
   for (let it = 0; it < 6; it++) {
     const err = sub(goal, cur.rel);
-    if (norm(err) < 50e3) break;
+    if (norm(err) < 8e3) break;
     const J: number[][] = [[], [], []];
     const eps = 0.5;
     for (let k = 0; k < 3; k++) {

@@ -39,6 +39,8 @@ export function turbulence(size = 512) {
   t.wrapS = t.wrapT = T.RepeatWrapping;
   t.magFilter = T.LinearFilter;
   t.minFilter = T.LinearMipmapLinearFilter;
+  // 贴地视角下的地表颗粒需要各向异性采样，否则沿视线糊成条纹。
+  t.anisotropy = 4;
   t.generateMipmaps = t.needsUpdate = true;
   return t;
 }

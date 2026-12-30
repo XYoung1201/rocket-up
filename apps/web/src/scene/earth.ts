@@ -87,6 +87,8 @@ export class EarthSystem {
   fill = new T.HemisphereLight(0xb4d6ff, 0x6e6254, 0.46);
   earthUniforms: Record<string, T.IUniform>;
   ready: Promise<void>;
+  /** 月面贴图载入后供近月地形共用 */
+  onMoonMap: (map: T.Texture) => void = () => {};
   private mapsOK = false;
   private sunColor = new T.Color(0xfff7ec);
   private dawnColor = new T.Color(0xffb378);
@@ -146,7 +148,8 @@ export class EarthSystem {
     this.earth = new T.Mesh(new T.PlaneGeometry(2, 2), mat);
     this.earth.frustumCulled = false;
     this.earth.renderOrder = -1000;
-    this.moon = new T.Mesh(new T.SphereGeometry(1737.4, 80, 48), new T.MeshStandardMaterial({ roughness: 1, fog: false }));
+    // 几何旋转到月固系：+X 指向地球一侧的零经度，+Z 为北极。
+    this.moon = new T.Mesh(new T.SphereGeometry(1737.4, 128, 80).rotateX(Math.PI / 2), new T.MeshStandardMaterial({ roughness: 1, fog: false }));
     scene.fog = new T.FogExp2(0xb9d7ef, 0);
     const light = this.sunLight;
     light.castShadow = true;
@@ -186,8 +189,24 @@ export class EarthSystem {
     this.mapsOK = maps.slice(1, 4).every((t) => t.status === 'fulfilled');
     if (maps[4].status === 'fulfilled') {
       this.moon.material.map = maps[4].value;
+      this.onMoonMap(maps[4].value);
       this.moon.material.needsUpdate = true;
     }
+  }
+
+  private sky = new T.Color(0xb4d6ff);
+  /** 月面附近没有天光，只留被照亮的月壤从下方反射的弱光。up 为空时恢复地球环境。 */
+  lunar(up: T.Vector3 | null, sun: T.Vector3) {
+    const { fill, scene } = this;
+    fill.color.copy(this.sky);
+    if (!up) return;
+    const day = T.MathUtils.smoothstep(up.dot(sun), -0.02, 0.35);
+    fill.color.setRGB(0.012, 0.014, 0.018);
+    fill.groundColor.setRGB(0.62, 0.59, 0.55);
+    fill.position.copy(up);
+    fill.intensity = 0.06 + 0.75 * day;
+    scene.environmentIntensity = 0.05 + 0.1 * day;
+    scene.environmentRotation.setFromQuaternion(new T.Quaternion().setFromUnitVectors(polar, up));
   }
 
   setSize(width: number, height: number, scale: number) {
@@ -218,6 +237,7 @@ export class EarthSystem {
     focus = new T.Vector3(),
     shadowRadius = 0.05,
     illum = 1,
+    moonTurn: T.Quaternion | null = null,
   ) {
     this.group.position.copy(center);
     this.group.rotation.y = gmst;
@@ -238,7 +258,7 @@ export class EarthSystem {
     this.stars.material.uniforms.dpr.value = this.renderer.getPixelRatio();
     this.stars.visible = alt > 13 || sunDir.dot(this.up) < 0.04;
     this.moon.position.copy(moonPos);
-    this.moon.lookAt(center);
+    if (moonTurn) this.moon.quaternion.copy(moonTurn);
 
     const sunHeight = sunDir.dot(this.up);
     const space = T.MathUtils.smoothstep(alt, 18, 105);

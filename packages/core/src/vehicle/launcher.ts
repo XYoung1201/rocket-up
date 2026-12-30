@@ -220,6 +220,20 @@ export const LAUNCHER_PRESETS: LauncherConfig[] = [
     maxG: 4.5,
     recovery: 'rtls',
   },
+  {
+    id: 'ru10',
+    name: 'RU-10 登月重型 · 三芯并联 + 氢氧三级',
+    diameter: 5.0,
+    stages: [
+      { name: '芯一级', fuel: 'kerolox', cycle: 'staged', engines: 7, thrustVacPerEngine: 1340e3, propellant: 480000, dryMass: 38000, throttleMin: 0.55 },
+      { name: '芯二级', fuel: 'kerolox', cycle: 'staged', engines: 2, thrustVacPerEngine: 1450e3, propellant: 210000, dryMass: 15000, throttleMin: 0.5, restarts: 1 },
+      { name: '芯三级', fuel: 'hydrolox', cycle: 'expander', engines: 3, thrustVacPerEngine: 110e3, propellant: 62000, dryMass: 7200, throttleMin: 0.6, restarts: 3 },
+    ],
+    boosters: { count: 2, fuel: 'kerolox', cycle: 'staged', engines: 7, thrustVacPerEngine: 1340e3, propellant: 480000, dryMass: 34000, diameter: 5.0 },
+    fairing: { mass: 4200, length: 16, diameter: 6.0 },
+    maxQ: 36000,
+    maxG: 4.2,
+  },
 ];
 
 export interface LaunchSite {

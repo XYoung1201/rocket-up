@@ -251,6 +251,16 @@ export class SoundDeck {
       return;
     }
     this.coreSpeed = 0;
+    const ship = tm.capsule,
+      moon = tm.lunar;
+    if (ship && store.running && !ship.sinceLanding) {
+      // 再入气动噪声随动压增大，开伞后只剩风声。
+      const rho = Math.exp(-Math.max(0, ship.alt) / 7400);
+      const q = 0.6 * rho * ship.speed ** 2;
+      return this.engine(Math.min(0.55, 0.055 * Math.sqrt(q / 100)));
+    }
+    // 月面没有空气，只有经结构传来的低沉振动。
+    if (moon && store.running && moon.throttle > 0) return this.engine(0.1 + 0.16 * moon.throttle);
     this.engine(loud);
   }
 
@@ -309,6 +319,21 @@ export class SoundDeck {
     this.burst(t, 1.4, 'lowpass', 420, 2.2 * k);
     this.burst(t + 0.08, 4.5, 'lowpass', 110, 3 * k);
     for (let i = 0; i < 7; i++) this.burst(t + 1.6 + Math.random() * 3.4, 0.16, 'bandpass', 500 + 1500 * Math.random(), 0.3 * k);
+  }
+
+  /** 开伞：伞绳拉直的脆响、伞衣兜风的闷响与随后的抖动声。 */
+  private canopy(main: boolean) {
+    const t = this.ctx!.currentTime;
+    const k = main ? 1 : 0.6;
+    this.burst(t, 0.12, 'highpass', 1500, 0.35 * k);
+    this.burst(t + 0.12, 0.55, 'lowpass', main ? 260 : 420, 1.5 * k);
+    for (let i = 0; i < 9; i++) this.burst(t + 0.5 + i * 0.11 + Math.random() * 0.05, 0.13, 'bandpass', 380 + 240 * Math.random(), 0.4 * k * 0.82 ** i);
+  }
+  /** 气囊充气 */
+  private air() {
+    const t = this.ctx!.currentTime;
+    this.burst(t, 1.5, 'highpass', 1900, 0.16);
+    this.burst(t, 1.1, 'bandpass', 700, 0.18);
   }
 
   private coreSpeed = 0;
@@ -417,6 +442,14 @@ export class SoundDeck {
       if (/^(bsep|fairing|sep\d*|sep)$/.test(e.key)) this.thump();
       else if (/^ign\d+$|^burn2$|^ign$|^rec-(bbign|entryign|landign|legs)$/.test(e.key)) this.thump(0.35);
       else if (e.key === 'orbit' && e.level === 'success') this.chime([660, 880, 1320]);
+      else if (/^cap-(drogue|main)$/.test(e.key)) this.canopy(e.key === 'cap-main');
+      else if (/^(cap-sep|cap-shield|ly-sep|ly-lift)$/.test(e.key)) this.thump(0.5);
+      else if (/^ly-(loi|doi|pdi)$/.test(e.key)) this.thump(0.3);
+      else if (e.key === 'cap-bags') this.air();
+      else if (/^(cap-landed|ly-landed)$/.test(e.key)) {
+        this.thump(0.7);
+        this.chime([523, 659, 784, 1047]);
+      } else if (e.key === 'ly-orbit' || e.key === 'ly-ascent-done') this.chime([660, 880, 1320]);
       else if (e.key === 'rec-land') this.chime([523, 659, 784, 1047]);
       else if (e.key === 'cut' && e.level === 'success') this.chime([880, 1320], 0.1);
       else if (e.level === 'fail') this.chime([440, 330, 220], 0.18);

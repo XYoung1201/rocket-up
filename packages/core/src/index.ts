@@ -16,5 +16,8 @@ export * from './sim/types';
 export * from './sim/mission';
 export * from './sim/presets';
 export * from './sim/recovery';
+export * from './sim/capsule';
+export * from './sim/lunar';
+export * from './env/land';
 export * from './sim/session';
 export * from './orbit/transfer';

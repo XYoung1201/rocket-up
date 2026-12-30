@@ -2865,3 +2865,73 @@ dialog h2 {
     transition: none;
   }
 }
+
+/* 梦舟返回与揽月落月 */
+.ship-track {
+  list-style: none;
+  margin: 4px 0 14px;
+  padding: 0;
+}
+.ship-track li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  position: relative;
+  color: var(--muted);
+}
+.ship-track li + li::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  top: -10px;
+  height: 20px;
+  width: 1px;
+  background: var(--line2);
+}
+.ship-track i {
+  justify-self: center;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid var(--line2);
+  background: var(--rail);
+  position: relative;
+}
+.ship-track .done {
+  color: var(--text);
+}
+.ship-track .done i {
+  background: var(--green);
+  border-color: var(--green);
+}
+.ship-track .done + li::before {
+  background: var(--green);
+}
+.ship-track .current {
+  color: var(--gold);
+  font-weight: 600;
+}
+.ship-track .current i {
+  background: var(--gold);
+  border-color: var(--gold);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--gold) 22%, transparent);
+}
+.ship-track small {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.ship .row {
+  margin-top: 10px;
+}
+.ship .btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+@media (max-width: 759px), (max-height: 539px) {
+  .tool-open .xfer-strip,
+  .brief-open .xfer-strip {
+    display: none;
+  }
+}

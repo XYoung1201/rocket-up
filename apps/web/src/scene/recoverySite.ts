@@ -589,7 +589,7 @@ function bargeSideGeometry(pts: T.Vector2[], bands: { y0: number; y1: number }[]
   return geo;
 }
 
-const seaVertex = /* glsl */ `
+export const seaVertex = /* glsl */ `
 #include <common>
 #include <logdepthbuf_pars_vertex>
 uniform float uTime;
@@ -612,7 +612,8 @@ gl_Position=projectionMatrix*viewMatrix*wp;
 #include <logdepthbuf_vertex>
 }`;
 
-const seaFragment = /* glsl */ `
+/** 定义 OPEN_SEA 时为开阔海面，不含驳船周围的白沫、尾流和灯光。 */
+export const seaFragment = /* glsl */ `
 #include <logdepthbuf_pars_fragment>
 uniform sampler2D noiseMap;
 uniform float uTime;
@@ -694,6 +695,7 @@ col+=vec3(1.,.94,.83)*spec;
 float fog=1.-exp(-length(p)*.00007);
 vec3 air=mix(vec3(.003,.007,.018),vec3(.462,.693,.894),dayc);
 col=mix(col,air,clamp(fog,0.,1.));
+#ifndef OPEN_SEA
 // 驳船四周贴体白沫与尾部尾流：按圆角矩形船体轮廓包络（半长 220 m、半宽 150 m、圆角半径 34 m）
 vec2 bq=abs(p)-vec2(186.,116.);
 float d=length(max(bq,0.))+min(max(bq.x,bq.y),0.)-34.;
@@ -720,6 +722,7 @@ col=mix(col,vec3(.72,.82,.89)*(.45+.55*dayc),clamp(foam,0.,1.)*.65);
 // 夜间船沿泛光灯洒在近处海面的暖色光晕，随波纹轻微起伏
 float floodSea=(1.-dayc)*exp(-max(d,0.)/86.);
 col+=vec3(1.0,.70,.40)*floodSea*(.14+.10*fn2)*(.72+.28*nz);
+#endif
 // 当地雷暴云闪：瞬间照亮驳船周边海面波纹
 col+=vec3(.55,.68,.95)*uFlash*(.30+.22*dayc);
 float edge=1.-smoothstep(19000.,34800.,dist);

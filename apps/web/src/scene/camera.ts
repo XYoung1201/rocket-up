@@ -2,7 +2,7 @@ import * as T from 'three';
 import type { RecoverySnap, RocketSnap, SatSnap, Vec3 } from '@rocket-up/core';
 import type { LaunchSite } from './pad';
 import type { RocketModel } from './rocket';
-import type { SatelliteModel } from './satellite';
+import type { Craft } from './satellite';
 import type { ReturningCore } from './returning';
 import { KM, bodyQuat, eciDir, eciToScene } from './util';
 import { R } from './earth';
@@ -39,6 +39,10 @@ export class FlightCamera {
   solarDist = 420;
   /** 轨道视角的环绕中心（默认地心；地月转移近月段切到月心） */
   orbitPivot: { pos: T.Vector3; radius: number } | null = null;
+  /** 近月飞行时以月心为重力中心，决定画面的上方与飞行方向 */
+  protected gravity: { center: T.Vector3; v: Vec3 } | null = null;
+  /** 相机最低高度约束，由当前所在的地表提供 */
+  protected floor: ((p: T.Vector3) => void) | null = null;
   private orbitStart = true;
   private coreBurn = 0;
   protected manual = false;
@@ -154,7 +158,7 @@ export class FlightCamera {
   }
 
   /** 以载荷为参考保存分离前一帧的构图；切换浮动原点时不在 ECI 里追赶卫星。 */
-  protected releasePayload(sat: SatelliteModel, t: number) {
+  protected releasePayload(sat: Craft, t: number) {
     if (!['pad', 'chase', 'engine', 'wide'].includes(this.mode)) return;
     const offset = this.focusPos.clone().sub(sat.root.getWorldPosition(new T.Vector3()));
     const line = this.camera.position.clone().sub(this.focusPos);
@@ -267,7 +271,7 @@ export class FlightCamera {
   protected follow(
     site: LaunchSite,
     rocket: RocketModel,
-    sat: SatelliteModel,
+    sat: Craft,
     Rk: RocketSnap | null,
     S: SatSnap | null,
     center: T.Vector3,
@@ -282,8 +286,8 @@ export class FlightCamera {
     const frame = this.aperture(dt);
     if (this.mode === 'solar') return;
     const position = Rk ? rocket.root.position : sat.root.position;
-    const up = position.clone().sub(center).normalize();
-    const fwd = eciDir((Rk ?? S)!.v);
+    const up = position.clone().sub(this.gravity?.center ?? center).normalize();
+    const fwd = eciDir(this.gravity?.v ?? (Rk ?? S)!.v);
     fwd.addScaledVector(up, -fwd.dot(up));
     if (fwd.lengthSq() < 1e-7) fwd.set(up.z, 0, -up.x);
     fwd.normalize();
@@ -373,10 +377,11 @@ export class FlightCamera {
       const body = Math.max(...sat.bus);
       const span = sat.bus[1] + 1.2 + 2 * sat.wingLen;
       const arm = ease(phase, 0.025, 0.98);
-      const fit = lerp(body * 3.36, span * 1.51, Math.sin(arm * Math.PI * 0.5));
+      const fit = sat.frameSize || lerp(body * 3.36, span * 1.51, Math.sin(arm * Math.PI * 0.5));
       const d = this.dist || Math.max(body * 0.94 * KM, fit * this.zoom * KM * (this.mode === 'wide' ? 2.26 : 1));
       sat.root.getWorldPosition(target);
-      target.addScaledVector(up, this.pan * body * KM);
+      if (sat.frameShift) target.addScaledVector(new T.Vector3(1, 0, 0).applyQuaternion(sat.root.quaternion), sat.frameShift * KM);
+      target.addScaledVector(up, this.pan * (sat.frameSize ? sat.frameSize * 0.4 : body) * KM);
       cam.position.copy(target).addScaledVector(offset(this.az, this.el), d);
       if (this.transfer) {
         const old = this.transfer;
@@ -447,6 +452,7 @@ export class FlightCamera {
         cam.position.copy(site.enu.localToWorld(minY));
       }
     }
+    if (this.mode !== 'orbit') this.floor?.(cam.position);
     this.aim(target, tangent, viewHeight, frame);
   }
 

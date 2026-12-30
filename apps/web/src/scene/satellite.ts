@@ -6,7 +6,7 @@ import { insulation, radiator, solarCells } from './blankets';
 import { arrayJoints } from './kinematics';
 import { Exhaust } from './exhaust';
 
-function materials() {
+export function materials() {
   return {
     foil: insulation(),
     cells: solarCells(),
@@ -31,7 +31,7 @@ function materials() {
     }),
   };
 }
-type Finishes = ReturnType<typeof materials>;
+export type Finishes = ReturnType<typeof materials>;
 
 /** 机身的承力边梁、隔热包、散热镜片和线束。 */
 function busHardware(m: Finishes, bus: Vec3) {
@@ -186,24 +186,162 @@ type Wing = {
   joints: T.Mesh[];
 };
 
-export class SatelliteModel {
+/** 在轨航天器的公共部分：折叠太阳翼、姿控喷口、矢量标注。各型号只负责自己的舱体。 */
+export abstract class Craft {
   root = new T.Group();
   vectors = new T.Group();
   axes = new T.Group();
+  abstract bus: Vec3;
+  wingLen = 0;
+  wingW = 0;
+  /** 机位取景的尺度 m 与沿本体 +X 的中心偏移，尺度为 0 时按外形推算 */
+  frameSize = 0;
+  frameShift = 0;
   private arrows: Record<string, T.ArrowHelper> = {};
   private wings: Wing[] = [];
   /** 再入时太阳翼烧蚀脱落 */
   setWings(on: boolean) {
     for (const w of this.wings) w.drive.visible = on;
   }
+  protected rcs: { axis: number; sign: number; jet: Exhaust }[] = [];
+
+  abstract setThrust(burning: boolean, torque: Vec3 | null, t: number): void;
+
+  /** bus 为喷口所在的包络盒，s 为喷口尺度 */
+  protected addRcs(parent: T.Object3D, bus: Vec3, s: number, m: Finishes) {
+    // 12 个喷口按力偶配对。安装臂 r 和反推力 F 满足 r × F 的符号与遥测一致。
+    const pods = new Hardware();
+    for (let axis = 0; axis < 3; axis++)
+      for (const sign of [-1, 1])
+        for (const arm of [-1, 1]) {
+          const i = (axis + 1) % 3,
+            j = (axis + 2) % 3;
+          const p: XYZ = [0, 0, 0];
+          p[i] = (arm * bus[i]) / 2;
+          p[j] = (-arm * sign * bus[j]) / 2;
+          const d = new T.Vector3().setComponent(j, -arm * sign);
+          const q = new T.Quaternion().setFromUnitVectors(new T.Vector3(0, -1, 0), d);
+          pods.box(m.steel, p, [0.13 * s, 0.13 * s, 0.13 * s], 0, 0.017 * s);
+          const tip = new T.Vector3(...p).addScaledVector(d, 0.158 * s);
+          const loc = new T.Vector3(...p).addScaledVector(d, 0.107 * s);
+          pods.cyl(m.shroud, loc.toArray(), 0.044 * s, 0.104 * s, 14, 0.023 * s, true).quaternion.copy(q);
+          pods
+            .ring(m.amber, tip.toArray(), 0.044 * s, 0.006 * s, 12)
+            .quaternion.copy(q)
+            .multiply(new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), Math.PI / 2));
+          const jet = new Exhaust(0.044 * s, 0.92 * s, '#69a5ff', '#d8f5ff', 'rcs', axis + 0.35);
+          jet.mesh.position.copy(tip);
+          jet.mesh.quaternion.copy(q);
+          this.rcs.push({ axis, sign, jet });
+          parent.add(jet.mesh);
+        }
+    parent.add(pods.build('姿控喷口'));
+  }
+
+  /** y 为翼根到本体轴线的距离，s 为驱动机构尺度 */
+  protected addWings(parent: T.Object3D, y: number, s: number, wingLen: number, wingW: number, m: Finishes) {
+    this.wingLen = wingLen;
+    this.wingW = wingW;
+    const panel = panelHardware(m, wingW, wingLen / 3);
+    for (const side of [1, -1]) {
+      const drive = new T.Group();
+      drive.name = '太阳翼驱动机构';
+      drive.position.y = side * y;
+      const hub = new Hardware();
+      hub.cyl(m.steel, [0, side * 0.034, 0], 0.17 * s, 0.082, 32);
+      hub.ring(m.amber, [0, side * 0.066, 0], 0.15 * s, 0.018 * s);
+      drive.add(hub.build('SADA'));
+      const leaves = [panel.clone(), panel.clone(), panel.clone()];
+      const yoke = [m.alloy, m.amber, m.alloy].map((mat) => {
+        const beam = new T.Mesh(new T.CylinderGeometry(0.017, 0.017, 1, 10), mat);
+        beam.castShadow = true;
+        return beam;
+      });
+      const joints = leaves.map(() => {
+        const joint = new T.Mesh(new T.CylinderGeometry(0.019, 0.019, wingW * 0.84, 10), m.steel);
+        joint.rotation.z = Math.PI / 2;
+        joint.castShadow = true;
+        return joint;
+      });
+      drive.add(...yoke, ...leaves, ...joints);
+      this.wings.push({ drive, leaves, yoke, joints });
+      parent.add(drive);
+    }
+    this.setDeploy(0, 0);
+  }
+
+  setDeploy(deploy: number, sada: number) {
+    this.wings.forEach(({ drive, leaves, yoke, joints }, i) => {
+      const side = i === 0 ? 1 : -1;
+      drive.rotation.y = sada;
+      const { points, angle } = arrayJoints(this.wingLen, deploy, side);
+      yoke.forEach((beam, k) => {
+        const end = new T.Vector3((k - 1) * this.wingW * 0.36, ...points[0]);
+        connect(beam, new T.Vector3(0, side * 0.056, 0), end);
+      });
+      leaves.forEach((leaf, k) => {
+        const [y, z] = points[k],
+          [y1, z1] = points[k + 1];
+        leaf.position.set(0, (y + y1) / 2, (z + z1) / 2);
+        leaf.rotation.x = side * (k === 1 ? -1 : 1) * angle;
+        joints[k].position.set(0, y, z);
+      });
+    });
+  }
+
+  protected updateRcs(torque: Vec3 | null, t: number) {
+    for (const { axis, sign, jet } of this.rcs) {
+      const demand = (torque?.[axis] ?? 0) * sign;
+      const duty = Math.min(1, 0.22 + demand * 0.14);
+      const on = demand > 0.002 && (t * 6 + axis / 3) % 1 < duty;
+      jet.update(on ? 0.6 + 0.34 * duty : 0, 0.41, t);
+    }
+  }
+
+  protected addGuides() {
+    const l = Math.max(...this.bus) * 2.2;
+    const arrow = (dir: T.Vector3, color: number, len: number) => {
+      const a = new T.ArrowHelper(dir, new T.Vector3(), len, color, len * 0.086, len * 0.042);
+      for (const child of [a.line, a.cone]) {
+        child.renderOrder = 10;
+        const mat = child.material as T.Material;
+        mat.depthTest = false;
+        mat.depthWrite = false;
+        mat.transparent = true;
+        mat.opacity = 0.81;
+      }
+      return a;
+    };
+    for (const [name, col, k] of [
+      ['sun', 0xffd54a, 1.3],
+      ['nadir', 0x5fffc4, 1.2],
+      ['mag', 0xb38cff, 1],
+      ['thrust', 0xff7a3c, 1.4],
+      ['target', 0x4ef2ff, 1.4],
+    ] as const) {
+      this.arrows[name] = arrow(new T.Vector3(1, 0, 0), col, l * k);
+      this.vectors.add(this.arrows[name]);
+    }
+    [0xff5e78, 0x5fffc4, 0x4c9dff].forEach((col, i) => this.axes.add(arrow(new T.Vector3().setComponent(i, 1), col, l * 0.81)));
+    this.root.add(this.vectors, this.axes);
+  }
+
+  setVector(name: string, dirBody: Vec3 | null) {
+    const a = this.arrows[name];
+    a.visible = !!dirBody;
+    if (dirBody) a.setDirection(new T.Vector3(...dirBody).normalize());
+  }
+}
+
+export class SatelliteModel extends Craft {
   private jet: Exhaust;
-  private rcs: { axis: number; sign: number; jet: Exhaust }[] = [];
 
   constructor(
     readonly bus: Vec3,
-    readonly wingLen: number,
-    readonly wingW: number,
+    wingLen: number,
+    wingW: number,
   ) {
+    super();
     const m = materials();
     const [x, y, z] = bus.map((n) => n / 2);
     const s = Math.min(x, y, z);
@@ -243,123 +381,13 @@ export class SatelliteModel {
     this.jet.mesh.position.y = -0.615 * s;
     nozzle.add(this.jet.mesh);
     this.root.add(nozzle);
-
-    // 12 个喷口按力偶配对。安装臂 r 和反推力 F 满足 r × F 的符号与遥测一致。
-    const pods = new Hardware();
-    for (let axis = 0; axis < 3; axis++)
-      for (const sign of [-1, 1])
-        for (const arm of [-1, 1]) {
-          const i = (axis + 1) % 3,
-            j = (axis + 2) % 3;
-          const p: XYZ = [0, 0, 0];
-          p[i] = (arm * bus[i]) / 2;
-          p[j] = (-arm * sign * bus[j]) / 2;
-          const d = new T.Vector3().setComponent(j, -arm * sign);
-          const q = new T.Quaternion().setFromUnitVectors(new T.Vector3(0, -1, 0), d);
-          pods.box(m.steel, p, [0.13 * s, 0.13 * s, 0.13 * s], 0, 0.017 * s);
-          const tip = new T.Vector3(...p).addScaledVector(d, 0.158 * s);
-          const loc = new T.Vector3(...p).addScaledVector(d, 0.107 * s);
-          pods.cyl(m.shroud, loc.toArray(), 0.044 * s, 0.104 * s, 14, 0.023 * s, true).quaternion.copy(q);
-          pods
-            .ring(m.amber, tip.toArray(), 0.044 * s, 0.006 * s, 12)
-            .quaternion.copy(q)
-            .multiply(new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), Math.PI / 2));
-          const jet = new Exhaust(0.044 * s, 0.92 * s, '#69a5ff', '#d8f5ff', 'rcs', axis + 0.35);
-          jet.mesh.position.copy(tip);
-          jet.mesh.quaternion.copy(q);
-          this.rcs.push({ axis, sign, jet });
-          this.root.add(jet.mesh);
-        }
-    this.root.add(pods.build('姿控喷口'));
-    const panel = panelHardware(m, wingW, wingLen / 3);
-    for (const side of [1, -1]) {
-      const drive = new T.Group();
-      drive.name = '太阳翼驱动机构';
-      drive.position.y = side * y;
-      const hub = new Hardware();
-      hub.cyl(m.steel, [0, side * 0.034, 0], 0.17 * s, 0.082, 32);
-      hub.ring(m.amber, [0, side * 0.066, 0], 0.15 * s, 0.018 * s);
-      drive.add(hub.build('SADA'));
-      const leaves = [panel.clone(), panel.clone(), panel.clone()];
-      const yoke = [m.alloy, m.amber, m.alloy].map((mat) => {
-        const beam = new T.Mesh(new T.CylinderGeometry(0.017, 0.017, 1, 10), mat);
-        beam.castShadow = true;
-        return beam;
-      });
-      const joints = leaves.map(() => {
-        const joint = new T.Mesh(new T.CylinderGeometry(0.019, 0.019, wingW * 0.84, 10), m.steel);
-        joint.rotation.z = Math.PI / 2;
-        joint.castShadow = true;
-        return joint;
-      });
-      drive.add(...yoke, ...leaves, ...joints);
-      this.wings.push({ drive, leaves, yoke, joints });
-      this.root.add(drive);
-    }
-    this.setDeploy(0, 0);
+    this.addRcs(this.root, bus, s, m);
+    this.addWings(this.root, y, s, wingLen, wingW, m);
     this.addGuides();
-  }
-
-  setDeploy(deploy: number, sada: number) {
-    this.wings.forEach(({ drive, leaves, yoke, joints }, i) => {
-      const side = i === 0 ? 1 : -1;
-      drive.rotation.y = sada;
-      const { points, angle } = arrayJoints(this.wingLen, deploy, side);
-      yoke.forEach((beam, k) => {
-        const end = new T.Vector3((k - 1) * this.wingW * 0.36, ...points[0]);
-        connect(beam, new T.Vector3(0, side * 0.056, 0), end);
-      });
-      leaves.forEach((leaf, k) => {
-        const [y, z] = points[k],
-          [y1, z1] = points[k + 1];
-        leaf.position.set(0, (y + y1) / 2, (z + z1) / 2);
-        leaf.rotation.x = side * (k === 1 ? -1 : 1) * angle;
-        joints[k].position.set(0, y, z);
-      });
-    });
   }
 
   setThrust(burning: boolean, torque: Vec3 | null, t: number) {
     this.jet.update(burning ? 0.88 : 0, 0.7, t);
-    for (const { axis, sign, jet } of this.rcs) {
-      const demand = (torque?.[axis] ?? 0) * sign;
-      const duty = Math.min(1, 0.22 + demand * 0.14);
-      const on = demand > 0.002 && (t * 6 + axis / 3) % 1 < duty;
-      jet.update(on ? 0.6 + 0.34 * duty : 0, 0.41, t);
-    }
-  }
-
-  private addGuides() {
-    const l = Math.max(...this.bus) * 2.2;
-    const arrow = (dir: T.Vector3, color: number, len: number) => {
-      const a = new T.ArrowHelper(dir, new T.Vector3(), len, color, len * 0.086, len * 0.042);
-      for (const child of [a.line, a.cone]) {
-        child.renderOrder = 10;
-        const mat = child.material as T.Material;
-        mat.depthTest = false;
-        mat.depthWrite = false;
-        mat.transparent = true;
-        mat.opacity = 0.81;
-      }
-      return a;
-    };
-    for (const [name, col, k] of [
-      ['sun', 0xffd54a, 1.3],
-      ['nadir', 0x5fffc4, 1.2],
-      ['mag', 0xb38cff, 1],
-      ['thrust', 0xff7a3c, 1.4],
-      ['target', 0x4ef2ff, 1.4],
-    ] as const) {
-      this.arrows[name] = arrow(new T.Vector3(1, 0, 0), col, l * k);
-      this.vectors.add(this.arrows[name]);
-    }
-    [0xff5e78, 0x5fffc4, 0x4c9dff].forEach((col, i) => this.axes.add(arrow(new T.Vector3().setComponent(i, 1), col, l * 0.81)));
-    this.root.add(this.vectors, this.axes);
-  }
-
-  setVector(name: string, dirBody: Vec3 | null) {
-    const a = this.arrows[name];
-    a.visible = !!dirBody;
-    if (dirBody) a.setDirection(new T.Vector3(...dirBody).normalize());
+    this.updateRcs(torque, t);
   }
 }

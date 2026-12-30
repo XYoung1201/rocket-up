@@ -1,5 +1,6 @@
 import type { RecoverySnap, Telemetry, SimEvent } from '@rocket-up/core';
 import { fmtMet } from './dom';
+import { shipEvent, shipPhase, shipReadings } from './ship';
 
 export interface Milestone {
   label: string;
@@ -61,6 +62,7 @@ export function flightSteps(events: SimEvent[], satellite: boolean, core = false
     const name = core
       ? coreLabels[e.key]
       : (labels[e.key] ??
+        shipEvent(e) ??
       (/^meco\d+$/.test(e.key)
         ? '主发动机关机'
         : /^sep\d+$/.test(e.key)
@@ -109,6 +111,8 @@ export function coreReadings(r: RecoverySnap): Reading[] {
 
 export function readings(tm: Telemetry, siteAltitude: number, core = false): Reading[] {
   if (core && tm.recovery?.active) return coreReadings(tm.recovery);
+  const ship = shipReadings(tm);
+  if (ship) return ship;
   if (tm.sat) {
     const s = tm.sat;
     return [
@@ -138,6 +142,10 @@ export function readings(tm: Telemetry, siteAltitude: number, core = false): Rea
 export const speeds = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000] as const;
 export function speedLimit(tm: Telemetry) {
   if (tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN') return 20;
+  const C = tm.capsule,
+    L = tm.lunar;
+  if (C) return C.sinceLanding ? 1000 : C.phase === 'COAST' || C.alt > 90e3 ? 50 : 20;
+  if (L && L.phase !== 'ORBIT' && L.phase !== 'APPROACH') return L.phase === 'LANDED' ? 1000 : L.phase === 'COAST' ? 200 : L.alt < 400 ? 10 : 50;
   if (tm.phase === 'ASCENT' || tm.rocket?.engineOn || tm.sat?.burning || (tm.recovery?.active && !tm.recovery.settled)) return 50;
   return 10000;
 }
@@ -151,6 +159,8 @@ export function phaseName(tm: Telemetry, solid: boolean) {
     if (tm.t >= -10) return '勤务臂撤离';
     return '发射倒计时';
   }
+  const ship = shipPhase(tm);
+  if (ship) return ship;
   if (tm.sat) return tm.sat.burning ? '轨道机动' : tm.result.status === 'partial' ? '非标称入轨' : '在轨运行';
   if (tm.result.status === 'success') return '入轨成功';
   if (tm.result.status === 'partial') return '非标称入轨';

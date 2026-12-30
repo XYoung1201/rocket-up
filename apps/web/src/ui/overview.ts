@@ -1,3 +1,4 @@
+import { shipKind } from './ship';
 import type { Telemetry } from '@rocket-up/core';
 import { store } from '../net';
 import { h, fmtMet } from './dom';
@@ -170,14 +171,18 @@ export class Overview {
   }
 
   private showSteps(tm: Telemetry, solid: boolean) {
-    const early = tm.t < 6.96 && tm.phase !== 'FAILED';
+    const early = tm.t < 6.96 && !tm.sat && tm.phase !== 'FAILED';
     const core = this.onCore() && !!tm.recovery?.active;
     const steps = early
       ? countdownSteps(store.config!.countdown, solid, tm.phase !== 'PRELAUNCH', tm.t)
       : flightSteps(store.events, !!tm.sat, core);
     this.skip.hidden = !(tm.phase === 'COUNTDOWN' && tm.t < -10.35);
+    const kind = shipKind();
+    const guided = !!tm.capsule || (!!tm.lunar && tm.lunar.phase !== 'ORBIT' && tm.lunar.phase !== 'APPROACH');
     $('satControls').hidden = !tm.sat || core;
-    text($('sequenceTitle'), early ? '发射程序' : core ? '芯一级回收' : tm.sat ? '卫星控制' : '飞行进程');
+    document.querySelectorAll<HTMLElement>('#satControls [data-panel]').forEach((b) => (b.hidden = b.dataset.panel === 'ship' ? !kind : guided || (!!tm.lunar && b.dataset.panel !== 'attitude')));
+    text($('shipLabel'), kind === 'lanyue' ? '月面着陆与起飞' : '返回地球');
+    text($('sequenceTitle'), early ? '发射程序' : core ? '芯一级回收' : tm.sat ? (kind ? '飞船控制' : '卫星控制') : '飞行进程');
     const sig = steps.map((s) => s.label + String(s.time) + s.current + s.completed).join('|') + tm.phase;
     if (sig === this.rowSig) return;
     this.rowSig = sig;

@@ -24,6 +24,7 @@ export class SequenceBar {
   private sig = '';
   private goal: number | null = null;
   private driver = new WarpDriver(store);
+  private skipped: boolean | null = null;
 
   constructor(
     private view: (who: SequenceStep['who']) => void,
@@ -34,6 +35,7 @@ export class SequenceBar {
     this.root.append(h('div', { class: 'seq-next' }, h('small', { text: '下一动作' }), this.name, this.left, this.jump), h('div', { class: 'seq-window' }, this.rail));
     store.on('reset', () => {
       this.goal = null;
+      this.skipped = null;
       this.sig = '';
     });
   }
@@ -117,7 +119,9 @@ export class SequenceBar {
       this.build();
     }
     const end = steps.at(-1)?.t ?? -Infinity;
-    const show = steps.length > 0 && tm.phase !== 'PRELAUNCH' && tm.phase !== 'FAILED' && tm.t > -10 && tm.t < end + 12;
+    // 跳过发射直接入轨时，上升段的动作不会发生。
+    if (this.skipped === null && tm.sat) this.skipped = store.events.some((e) => e.key === 'inject' || e.key === 'moon-orbit');
+    const show = !this.skipped && steps.length > 0 && tm.phase !== 'PRELAUNCH' && tm.phase !== 'FAILED' && tm.t > -10 && tm.t < end + 12;
     if (this.root.hidden === show) this.root.hidden = !show;
     if (!show) return;
     let at = 0;

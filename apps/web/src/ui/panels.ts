@@ -11,6 +11,7 @@ import { h, group, field, note, seg, chips, markChip, toggle, range, select, num
 import { Chart } from './chart';
 import { CLIMATE_NAMES, type ClimateMode } from './climate';
 import { COMP_COLORS } from './colors';
+import { Leap, moonStart, shipKind, shipPanel } from './ship';
 
 interface Panel {
   title: string;
@@ -30,6 +31,7 @@ export class Flyout {
   private lastUpdate = 0;
   private origin: HTMLButtonElement | null = null;
 
+  leap = new Leap(() => {});
   constructor(world: World) {
     this.panels = {
       mission: missionPanel(),
@@ -37,6 +39,7 @@ export class Flyout {
       orbit: orbitPanel(),
       attitude: attitudePanel(),
       companions: companionsPanel(),
+      ship: shipPanel(() => this.leap),
       view: viewPanel(world),
     };
     this.entries.forEach((b) =>
@@ -269,6 +272,8 @@ function missionPanel(): Panel {
 
   /** 跳过上升段，直接把卫星放到任意轨道，专注轨道与姿态练习。 */
   function injectEditor() {
+    if (shipKind() === 'lanyue')
+      return h('details', { class: 'advanced', open: true }, h('summary', { text: '直接环月' }), note('跳过发射与三天奔月，从环月圆轨道开始，直接练习落月。'), moonStart());
     const t = store.config!.target;
     const v = { hp: t.perigeeAlt, ha: t.apogeeAlt, inc: t.inc, raan: 0 };
     const box = h('div', { style: 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px' });

@@ -7,7 +7,8 @@ import { DEG, ecefToEci, ecefToGeodetic, eciToEcef, geodeticToEcef, norm } from 
 import { store, lerpV, slerpQ, hermiteR } from '../net';
 import { EarthSystem, cameraAltitude, planetOccludes, R as RE } from './earth';
 import { RocketModel } from './rocket';
-import { SatelliteModel } from './satellite';
+import type { Craft } from './satellite';
+import { ShipLayer, buildCraft } from './ships';
 import { LaunchSite } from './pad';
 import { FlightCamera } from './camera';
 import { eciToScene, bodyQuat, eciDir, KM } from './util';
@@ -48,7 +49,8 @@ export class World extends FlightCamera {
   private pipeline: FramePipeline;
   earth: EarthSystem;
   rocket = new RocketModel();
-  sat: SatelliteModel | null = null;
+  sat: Craft | null = null;
+  readonly ships: ShipLayer;
   satGhost = new THREE.Group();
   site: LaunchSite | null = null;
   debris = new Map<number, ReturnType<RocketModel['cloneDebris']> & { offset: THREE.Vector3; born: number }>();
@@ -130,6 +132,10 @@ export class World extends FlightCamera {
     pm.dispose();
     this.scene.add(this.rocket.root, this.satGhost, this.engineLight, this.storm.group, this.blast.frame, this.coreBlast.frame, this.entry.group, this.fireLight);
     this.core = new ReturningCore(this.scene);
+    this.ships = new ShipLayer(this.scene);
+    this.ships.earthMap = this.earth.earthUniforms.dayMap;
+    this.earth.onMoonMap = (map) => this.ships.setMoonMap(map);
+    this.floor = this.ships.floor;
     this.satGhost.visible = false;
     this.rocket.root.scale.setScalar(KM);
     const lineMat = (color: number, opacity: number) =>
@@ -177,6 +183,7 @@ export class World extends FlightCamera {
     });
     this.debris.clear();
     this.core.release(this.rocket);
+    this.ships.reset(this.sat);
     // 仅更改时刻、目标轨道、环境或复位任务时，复用已上传的部件与贴图。
     const geometryKey = JSON.stringify([site, store.config!.siteId, g]);
     if (!this.sat || !this.site || this.assemblyKey !== geometryKey) {
@@ -189,7 +196,7 @@ export class World extends FlightCamera {
         ...(this.site ? [this.site.frame] : []),
       );
       this.rocket.build(g);
-      this.sat = new SatelliteModel(g.satellite.bus, g.satellite.wingLength, g.satellite.wingWidth);
+      this.sat = buildCraft(g);
       this.satGhost.clear();
       const box = new THREE.BoxGeometry(...g.satellite.bus);
       const ghost = new THREE.LineSegments(
@@ -231,6 +238,7 @@ export class World extends FlightCamera {
     this.coreTrail.geometry.reset();
     this.exhaustTrail.reset();
     this.orbitTrail.geometry.reset();
+    this.moonTrail = false;
     this.previousTime = null;
     this.satDetached = false;
     this.lost = null;
@@ -316,6 +324,11 @@ export class World extends FlightCamera {
             ? siteEci(C!.site, gmst)
             : (S?.r ?? R?.r ?? [0, 0, 0]);
     const center = eciToScene([0, 0, 0], focus);
+    if (this.ships.prepare(a, b, tm, f, t, focus)) this.cold = true;
+    const { lunar, capsule } = this.ships;
+    this.gravity = this.ships.gravity;
+    /** 返回舱坠地或着陆器撞月 */
+    const crushed = broken && (capsule?.phase === 'FAILED' || lunar?.phase === 'FAILED');
     const sunDir = eciDir(tm.sunEci).normalize();
     const rk = this.rocket;
     const sat = this.sat;
@@ -355,10 +368,11 @@ export class World extends FlightCamera {
       }
       eciToScene(S.r, focus, sat.root.position);
       bodyQuat(S.q, sat.root.quaternion);
-      sat.root.visible = this.mode !== 'orbit' && !(broken && this.entry.age > 0.12);
+      sat.root.visible = this.mode !== 'orbit' && !(broken && this.entry.age > 0.12) && !crushed;
       sat.setWings(!S.reentry?.wings && !broken);
       sat.setDeploy(S.deploy, (S.sada * Math.PI) / 180);
       sat.setThrust(S.burning, S.rcsOn ? S.tauRcs : null, t);
+      this.ships.pose(sat, S, a, b, f, focus, center, t, delta > 0 ? Math.min(dtReal, 0.1) : 0);
       sat.vectors.visible = this.opts.vectors && !clean;
       sat.axes.visible = this.opts.axes && !clean;
       sat.setVector('sun', S.illum > 0 ? S.sunBody : null);
@@ -366,7 +380,7 @@ export class World extends FlightCamera {
       sat.setVector('mag', S.bBody);
       sat.setVector('thrust', S.thrustBody);
       sat.setVector('target', S.targetBody);
-      this.satGhost.visible = !clean && this.opts.target && S.mode !== 'DETUMBLE' && S.mode !== 'OFF' && sat.root.visible;
+      this.satGhost.visible = !clean && this.opts.target && S.mode !== 'DETUMBLE' && S.mode !== 'OFF' && sat.root.visible && !capsule && !(lunar && lunar.phase !== 'ORBIT');
       this.satGhost.position.copy(sat.root.position);
       bodyQuat(S.qRef, this.satGhost.quaternion);
     }
@@ -381,11 +395,12 @@ export class World extends FlightCamera {
       const want = THREE.MathUtils.clamp(far * 2.6, RE * 3.42, RE * 900);
       this.orbitDist += (want - this.orbitDist) * Math.min(1, dtReal * 1.5);
     }
-    if (X?.kind === 'moon' && X.moonKm !== null && X.moonKm < 70000) {
-      const mp = eciToScene(tm.moonEci, focus);
+    if (lunar || (X?.kind === 'moon' && X.moonKm !== null && X.moonKm < 70000)) {
+      const mp = this.ships.view.center.clone();
+      const range = lunar ? Math.hypot(...lunar.r) / 1000 : X!.moonKm!;
       if (!this.orbitPivot) {
         this.orbitPivot = { pos: mp, radius: 1737.4 };
-        this.orbitDist = Math.min(this.orbitDist, Math.max(8000, X.moonKm * 1.6));
+        this.orbitDist = Math.min(this.orbitDist, Math.max(6400, range * 1.6));
       } else this.orbitPivot.pos.copy(mp);
     } else if (this.orbitPivot) {
       this.orbitPivot = null;
@@ -404,15 +419,17 @@ export class World extends FlightCamera {
     const atLanding = !!landing && this.camera.position.distanceTo(landing) < this.camera.position.distanceTo(pads);
     this.site.setRange(this.camera, !atLanding && (!this.wreck || this.wreckNear || this.mode === 'orbit'));
     const camAlt = cameraAltitude(this.camera.position, center);
+    const simDt = store.running ? Math.min(dtReal, 0.05) * THREE.MathUtils.clamp(store.warp, 0.25, 4) : 0;
+    const onMoon = this.ships.surfaces(sat, this.camera, center, gmst, sunDir, t + this.idle, dtReal, this.mode !== 'solar', simDt);
     this.updateClimate(dtReal, camAlt, atLanding);
     if (C)
       this.core.update(
         C, rk, focus, center, gmst, t, t + this.idle, sunDir,
-        store.running ? Math.min(dtReal, 0.05) * THREE.MathUtils.clamp(store.warp, 0.25, 4) : 0,
+        simDt,
         this.camera, this.mode !== 'orbit' && this.mode !== 'solar', atLanding, this.climate.air, storm.value.z,
       );
     this.updateDebris(tm.debris, b, a, f, focus, t);
-    this.updateWreck(tm, C, R, S, center, gmst, sunDir, broken, dtReal);
+    this.updateWreck(tm, C, R, S, center, gmst, sunDir, broken, crushed, dtReal);
     const fixed = R ? ecefScene(eciToEcef(R.r, gmst)) : null;
     this.exhaustTrail.update(
       R,
@@ -434,8 +451,12 @@ export class World extends FlightCamera {
     if (this.mode !== 'orbit' && (clean || close || recovery || this.mode === 'wide')) {
       this.orbitLine.visible = this.orbitTrail.visible = this.ascentTrail.visible = this.coreTrail.visible = false;
     }
-    const shadowRadius =
-      S?.deploy !== undefined ? Math.max(0.004, sat.wingLen * 0.0015) : Math.min(0.09, (rk.height * 0.88 + 10) * KM);
+    const chuted = capsule && capsule.alt < 3000 && capsule.main > 0;
+    const shadowRadius = chuted
+      ? 0.05
+      : lunar?.separated && lunar.alt < 400
+        ? 0.034
+        : S?.deploy !== undefined ? Math.max(0.004, sat.wingLen * 0.0015) : Math.min(0.09, (rk.height * 0.88 + 10) * KM);
     this.renderer.shadowMap.enabled = this.opts.shadows && this.mode !== 'orbit' && close;
     this.earth.earthUniforms.weather.value = this.opts.clouds;
     this.earth.update(
@@ -449,8 +470,12 @@ export class World extends FlightCamera {
       this.opts.digital,
       this.focusPos,
       shadowRadius,
-      S?.illum ?? 1,
+      lunar ? this.moonlight(sunDir) : (S?.illum ?? 1),
+      this.ships.view.turn,
     );
+    this.earth.moon.visible = !onMoon;
+    this.earth.moon.position.copy(this.ships.view.center);
+    this.earth.lunar(onMoon && lunar && lunar.alt < 60000 ? this.ships.ground!.up : null, sunDir);
     this.clouds.update(this.camera, this.site, rk, R, padTime, sunDir, store.site!.alt);
     this.clouds.enabled &&= this.opts.clouds;
     const bloom = this.pipeline.bloom;
@@ -498,7 +523,7 @@ export class World extends FlightCamera {
   }
 
   /** 箭体或芯一级坠地爆炸，以及卫星再入。爆炸按真实时间推进，任务时钟停住后仍会播完。 */
-  private updateWreck(tm: Telemetry, C: Telemetry['recovery'], R: Telemetry['rocket'], S: SatSnap | null, center: THREE.Vector3, gmst: number, sun: THREE.Vector3, broken: boolean, dt: number) {
+  private updateWreck(tm: Telemetry, C: Telemetry['recovery'], R: Telemetry['rocket'], S: SatSnap | null, center: THREE.Vector3, gmst: number, sun: THREE.Vector3, broken: boolean, crushed: boolean, dt: number) {
     const { blast, coreBlast, entry, rocket, fireLight } = this;
     const show = this.mode !== 'orbit' && this.mode !== 'solar';
     const crash = tm.breakup?.kind === 'rocket' ? R : null;
@@ -510,11 +535,15 @@ export class World extends FlightCamera {
       fx.update(first ? 0 : dt, center, gmst, sun, this.climate.air.wind, show);
       if (first) this.onBlast(fx.frame.position.distanceTo(this.camera.position) * 1000);
     };
-    run(blast, crash?.r, crash ? rocket.height - rocket.stageBase[crash.stage] : 0, false);
+    const capsule = this.ships.capsule;
+    const fallen = crushed && capsule && S ? S.r : undefined;
+    run(blast, crash?.r ?? fallen, crash ? rocket.height - rocket.stageBase[crash.stage] : 3, !!fallen && capsule!.water);
     run(coreBlast, core?.r, rocket.stageTop[0] - rocket.stageBase[0], !!core && this.core.site!.isWater);
     if (crash) rocket.root.visible = show && blast.age < 0.08;
     if (core) this.core.root.visible = show && coreBlast.age < 0.08;
-    if (S?.reentry || broken) {
+    if (capsule && !broken) {
+      entry.update(dt, this.sat!.root.position, eciDir(capsule.phase === 'COAST' ? S!.v : airVelocity(S!)), capsule.heat, 3.1, false, show);
+    } else if ((S?.reentry || broken) && !crushed) {
       const v = eciDir(S?.v ?? [1, 0, 0]);
       entry.update(dt, this.sat!.root.position, v, S?.reentry?.heat ?? 0, Math.hypot(...this.sat!.bus) * 0.62, broken, show);
     } else if (entry.group.visible) entry.reset();
@@ -535,7 +564,8 @@ export class World extends FlightCamera {
     const { climate, storm: fx } = this;
     const bolt = climate.update(dt);
     const shown = this.opts.clouds && this.mode !== 'orbit' && this.mode !== 'solar' && !this.opts.digital;
-    const under = shown ? 1 - ease(alt, 1.5, 2.6) : 0;
+    // 天气模型只描述发射场，返回舱着陆区按晴天处理。
+    const under = shown && !this.ships.field ? 1 - ease(alt, 1.5, 2.6) : 0;
     const air = climate.air;
     const site = atLanding ? this.core.site! : this.site!;
     if (bolt && under > 0.5) fx.strike(bolt, atLanding ? [] : this.site!.masts);
@@ -602,15 +632,40 @@ export class World extends FlightCamera {
     }
     this.ascentTrail.visible = this.opts.trail && this.ascentTrail.geometry.drawRange.count > 2;
     this.coreTrail.visible = this.opts.trail && this.coreTrail.geometry.drawRange.count > 2;
-    if (sr) this.orbitTrail.geometry.append(eciDir(sr).multiplyScalar(KM));
-    this.orbitTrail.position.copy(center);
+    const L = this.ships.lunar;
+    const pivot = L ? this.ships.view.center : center;
+    if (!!L !== this.moonTrail) {
+      this.moonTrail = !!L;
+      this.orbitTrail.geometry.reset();
+      if (!L) this.setOrbitPath(store.orbitPath);
+    }
+    if (sr) this.orbitTrail.geometry.append(eciDir(L ? L.r : sr).multiplyScalar(KM));
+    this.orbitTrail.position.copy(pivot);
+    if (L && performance.now() - this.moonPathAt > 700) {
+      this.moonPathAt = performance.now();
+      this.drawPath(conicPath(L.r, L.v));
+    }
     this.orbitTrail.visible = this.opts.trail && this.orbitTrail.geometry.drawRange.count > 2;
     // 预测轨道
-    this.orbitLine.position.copy(center);
-    this.orbitLine.visible = this.opts.orbit && store.orbitPath.length > 2 && tm.phase !== 'PRELAUNCH';
+    this.orbitLine.position.copy(pivot);
+    this.orbitLine.visible = this.opts.orbit && !this.ships.capsule?.sinceLanding && L?.phase !== 'LANDED' && (!!L || store.orbitPath.length > 2) && tm.phase !== 'PRELAUNCH';
+  }
+
+  private moonTrail = false;
+  private moonPathAt = 0;
+
+  /** 月球本影内没有日照 */
+  private moonlight(sun: THREE.Vector3) {
+    const p = this.ships.view.center.clone().negate().add(this.focusPos);
+    const along = p.dot(sun);
+    return along > 0 ? 1 : ease(Math.sqrt(Math.max(0, p.lengthSq() - along * along)), 1734, 1739);
   }
 
   setOrbitPath(path: Vec3[]) {
+    if (!this.ships.lunar) this.drawPath(path);
+  }
+
+  private drawPath(path: Vec3[]) {
     let geometry = this.orbitLine.geometry;
     let points = geometry.getAttribute('position');
     if (!points || points.count < path.length) {
@@ -641,7 +696,7 @@ export class World extends FlightCamera {
       if (this.mode === 'orbit' && (tm.transfer?.kind === 'moon' || this.camera.position.distanceTo(center) > 60000))
         want.set('moon', { text: '月球', pos: this.earth.moon.position.clone(), cls: '' });
       if (tm.sat && this.sat && (this.mode === 'orbit' || this.camera.position.distanceTo(this.sat.root.position) > 2))
-        want.set('sat', { text: '卫星', pos: this.sat.root.position.clone(), cls: '' });
+        want.set('sat', { text: SHIP_NAME[store.geometry?.satellite.kind ?? 'satellite'], pos: this.sat.root.position.clone(), cls: '' });
       for (const d of tm.debris) {
         if (!d.alive || !this.opts.debris) continue;
         const e = this.debris.get(d.id);
@@ -711,6 +766,42 @@ function siteEci(s: { lat: number; lon: number; alt: number }, gmst: number): Ve
   const c = Math.cos(gmst),
     k = Math.sin(gmst);
   return [c * x - k * y, k * x + c * y, z];
+}
+
+const SHIP_NAME = { satellite: '卫星', mengzhou: '梦舟', lanyue: '揽月' };
+
+/** 相对大气的速度，返回舱的激波朝这个方向 */
+function airVelocity(S: SatSnap): Vec3 {
+  const w = 7.292115e-5;
+  return [S.v[0] + w * S.r[1], S.v[1] - w * S.r[0], S.v[2]];
+}
+
+/** 月心二体轨道的一圈，双曲线时画出近月段 */
+function conicPath(r: Vec3, v: Vec3): Vec3[] {
+  const mu = 4.9028e12;
+  const rn = Math.hypot(...r);
+  const h: Vec3 = [r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2], r[0] * v[1] - r[1] * v[0]];
+  const hn = Math.hypot(...h);
+  if (hn < 1e8) return [];
+  const rv = r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
+  const p = (hn * hn) / mu;
+  const ec = p / rn - 1,
+    es = (hn * rv) / (mu * rn);
+  const e = Math.hypot(ec, es);
+  const now = Math.atan2(es, ec);
+  const X = r.map((k) => k / rn) as Vec3;
+  const Y: Vec3 = [(h[1] * X[2] - h[2] * X[1]) / hn, (h[2] * X[0] - h[0] * X[2]) / hn, (h[0] * X[1] - h[1] * X[0]) / hn];
+  const lim = e < 1 ? Math.PI : Math.acos(-1 / e) * 0.985;
+  const out: Vec3[] = [];
+  for (let i = 0; i <= 256; i++) {
+    const nu = -lim + (2 * lim * i) / 256;
+    const d = p / (1 + e * Math.cos(nu));
+    if (d > 1.2e8 || d < 1.7374e6 * 0.999) continue;
+    const c = Math.cos(nu - now) * d,
+      s = Math.sin(nu - now) * d;
+    out.push([c * X[0] + s * Y[0], c * X[1] + s * Y[1], c * X[2] + s * Y[2]]);
+  }
+  return out;
 }
 
 function debrisName(d: DebrisSnap) {

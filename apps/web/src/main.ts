@@ -10,6 +10,7 @@ import { SequenceBar } from './ui/sequence';
 import { Overview } from './ui/overview';
 import { icon, installSymbols } from './ui/icons';
 import { Pilot } from './ui/pilot';
+import { Leap, shipName, shipStrip } from './ui/ship';
 import { Ending } from './ui/ending';
 import { deck } from './ui/audio';
 import { bootConfig, copyShareLink, screenshot } from './ui/tools';
@@ -20,6 +21,7 @@ installSymbols();
 const world = new World($<HTMLCanvasElement>('gl'));
 (window as unknown as { __ru: unknown }).__ru = { world, store };
 const panel = new Flyout(world);
+panel.leap = new Leap((m) => overview.notify(m, true));
 world.onBlast = (d) => deck.explosion(d);
 world.storm.onStrike = (d, k) => deck.thunder(d, k);
 const data = new Instruments();
@@ -79,12 +81,17 @@ function choose(mode: CamMode) {
 function updateCameras() {
   const tm = store.tm;
   if (!tm) return;
+  const craft = tm.capsule ? '返回舱' : shipName();
   cameraButtons.forEach((b, i) => {
     const key = b.dataset.cam;
     const pressed = world.mode === key;
     if (pressed !== b.classList.contains('on') || !b.hasAttribute('aria-pressed')) {
       b.classList.toggle('on', pressed);
       b.setAttribute('aria-pressed', String(pressed));
+    }
+    if (key === 'sat' && b.textContent !== craft) {
+      b.textContent = cameraSelect.options[i].textContent = craft;
+      if (pressed) $('cameraLabel').textContent = craft;
     }
     b.disabled = (key === 'pad' && (tm.t >= 11.5 || !!tm.sat)) || (key === 'chase' && !!tm.sat) || (key === 'core' && !tm.recovery?.active);
     if (key === 'core' || key === 'landing') b.hidden = cameraSelect.options[i].hidden = !tm.recovery;
@@ -199,7 +206,8 @@ addEventListener('keydown', (e) => {
       shoot();
       break;
     case 'j':
-      sequence.next();
+      if (panel.leap.active || Leap.can(store.tm)) panel.leap.toggle();
+      else sequence.next();
       break;
     case 'n':
       overview.stepOnce();
@@ -279,20 +287,14 @@ const xferEl = document.getElementById('xferStrip')!;
 let xferSig = '';
 function xferStrip(tm: Telemetry) {
   const X = tm.transfer;
-  if (!X || tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN') {
+  const ship = shipStrip(tm);
+  if ((!X && !ship) || tm.phase === 'PRELAUNCH' || tm.phase === 'COUNTDOWN') {
     if (!xferEl.hidden) xferEl.hidden = true;
     return;
   }
-  const parts: [string, string][] = [];
-  const moon = X.kind === 'moon';
-  parts.push([moon ? '地月转移' : '行星际逃逸', X.text]);
-  if (X.stage === 'parking' && X.tIgn > 0) parts.push(['点火倒计时', fmtClock(X.tIgn - tm.t)]);
-  if (moon && X.stage !== 'parking' && X.tArr > tm.t) parts.push(['预计抵达', fmtClock(X.tArr - tm.t)]);
-  if (moon && X.predictedMissKm != null && X.stage !== 'parking') parts.push(['预测近月高度', `${Math.max(0, X.predictedMissKm - 1737.4).toFixed(0)} km`]);
-  if (moon && X.minMoonKm != null && X.stage === 'done') parts.push(['最近距月心', `${X.minMoonKm.toFixed(0)} km`]);
-  if (!moon && X.c3 != null) parts.push(['C3', `${X.c3.toFixed(2)} km²/s²`]);
+  const parts: [string, string][] = ship ?? strip(X!, tm);
   const sig = parts.map((p) => p.join(':')).join('|');
-  if (sig === xferSig) return;
+  if (sig === xferSig && !xferEl.hidden) return;
   xferSig = sig;
   xferEl.hidden = false;
   xferEl.replaceChildren(...parts.map(([k, v], i) => {
@@ -306,6 +308,17 @@ function xferStrip(tm: Telemetry) {
     }
     return s;
   }));
+}
+function strip(X: NonNullable<Telemetry['transfer']>, tm: Telemetry) {
+  const parts: [string, string][] = [];
+  const moon = X.kind === 'moon';
+  parts.push([moon ? '地月转移' : '行星际逃逸', X.text]);
+  if (X.stage === 'parking' && X.tIgn > 0) parts.push(['点火倒计时', fmtClock(X.tIgn - tm.t)]);
+  if (moon && X.stage !== 'parking' && X.tArr > tm.t) parts.push(['预计抵达', fmtClock(X.tArr - tm.t)]);
+  if (moon && X.predictedMissKm != null && X.stage !== 'parking') parts.push(['预测近月高度', `${Math.max(0, X.predictedMissKm - 1737.4).toFixed(0)} km`]);
+  if (moon && X.minMoonKm != null && X.stage === 'done') parts.push(['最近距月心', `${X.minMoonKm.toFixed(0)} km`]);
+  if (!moon && X.c3 != null) parts.push(['C3', `${X.c3.toFixed(2)} km²/s²`]);
+  return parts;
 }
 function fmtClock(s: number) {
   s = Math.max(0, s);
@@ -334,6 +347,7 @@ function loop(now: number) {
     deck.climate(world.rainLevel, world.windLevel);
     updateCameras();
     sequence.update(tm);
+    panel.leap.update(tm);
     panel.tick(tm);
     data.draw(tm);
   }

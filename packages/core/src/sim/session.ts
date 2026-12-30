@@ -251,6 +251,8 @@ export class Session {
     const s = this.sim;
     if (s.phase === 'COUNTDOWN' || s.phase === 'PRELAUNCH') return 20;
     if (s.phase === 'ASCENT') return 50;
+    if (s.capsule) return s.capsule.done ? 1000 : s.capsule.phase === 'COAST' || s.capsule.alt > 90e3 ? 50 : 20;
+    if (s.lunar?.guided) return s.lunar.phase === 'LANDED' ? 1000 : s.lunar.phase === 'COAST' ? 200 : s.lunar.alt < 400 ? 10 : 50;
     if (s.rocket.engineOn || s.sat?.burning) return 50;
     if (s.sat?.reentry) return 20;
     if (s.recovery && !s.recovery.settled) return 50;
@@ -334,9 +336,9 @@ function roundPath(p: number[][]) {
 /** 精简遥测（四舍五入，降低带宽） */
 function slim(tm: Telemetry): Telemetry {
   return JSON.parse(
-    // GMST 舍入至 7 位有效数会让工位相对火箭抖动数米。位置保留毫米级精度。
+    // GMST 舍入至 7 位有效数会让工位相对火箭抖动数米，月固系与落点经纬度同理。位置保留毫米级精度。
     JSON.stringify(tm, (k, v) => {
-      if (k === 'gmst' || k === 't') return v;
+      if (k === 'gmst' || k === 't' || k === 'frame' || k === 'lat' || k === 'lon') return v;
       if (k === 'r' && Array.isArray(v)) return round(v, 3);
       return typeof v === 'number' ? (Math.abs(v) >= 1e5 ? Math.round(v * 10) / 10 : Number(v.toPrecision(7))) : v;
     }),

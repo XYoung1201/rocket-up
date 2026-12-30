@@ -5,8 +5,16 @@
  */
 import { Mat3, Vec3, mDiag } from '../math';
 
+/** satellite：普通卫星；mengzhou：两舱载人飞船；lanyue：登月舱 + 推进舱 */
+export type SpacecraftKind = 'satellite' | 'mengzhou' | 'lanyue';
+
 export interface SatelliteConfig {
   name: string;
+  kind?: SpacecraftKind;
+  /** 梦舟返回舱：分离后独立再入的部分 */
+  capsule?: { dryMass: number; propellant: number; heatshield: number };
+  /** 揽月两舱：推进舱负责近月制动与主减速，登月舱负责落月和月面起飞 */
+  lander?: { dryMass: number; propellant: number; thrust: number; isp: number };
   dryMass: number;
   propellant: number;
   bus: Vec3; // 外形尺寸 m (x, y, z)
@@ -82,7 +90,78 @@ export const SATELLITE_PRESETS: SatelliteConfig[] = [
       magNoise: 150e-9,
     },
   },
+  {
+    // 新一代载人飞船近地构型：返回舱 5.56 t，服务舱 6.24 t。
+    name: '梦舟载人飞船',
+    kind: 'mengzhou',
+    capsule: { dryMass: 5400, propellant: 160, heatshield: 620 },
+    dryMass: 7600,
+    propellant: 4200,
+    bus: [8.4, 4.1, 4.1],
+    wing: { count: 2, length: 6, width: 1.65, mass: 120, efficiency: 0.3 },
+    rw: { hMax: 260, tauMax: 1.4, J: 1.2, friction: 2e-4, layout: 'pyramid4' },
+    mtq: { mMax: 2200 },
+    engine: { thrust: 5000, isp: 320, misalign: 0.02 * (Math.PI / 180), offset: [-4.4, 0.002, 0.003] },
+    rcs: { thrust: 60, arm: 2, isp: 235 },
+    cd: 1.7,
+    cr: 1.25,
+    residualDipole: [2, -1.5, 2.5],
+    cpOffset: [-0.28, 0.02, -0.05],
+    power: { batteryWh: 12000, loadBase: 900, loadAdcs: 300, loadPayload: 2600 },
+    sensors: {
+      gyroArw: 0.002 * (Math.PI / 180) / 60,
+      gyroBiasRw: 5e-9,
+      gyroBias0: 0.6 * (Math.PI / 180) / 3600,
+      starTrackerNoise: 8 / 206265,
+      starTrackerRate: 4,
+      sunExclusion: 32 * (Math.PI / 180),
+      magNoise: 80e-9,
+    },
+  },
+  {
+    // 两舱共 26 t：登月舱 4.30 + 8.40 t，推进舱 1.94 + 11.36 t。
+    name: '揽月着陆器',
+    kind: 'lanyue',
+    lander: { dryMass: 4300, propellant: 8400, thrust: 60000, isp: 325 },
+    dryMass: 6240,
+    propellant: 19760,
+    bus: [8.1, 5.2, 5.2],
+    wing: { count: 2, length: 4.2, width: 2.6, mass: 90, efficiency: 0.3 },
+    rw: { hMax: 300, tauMax: 4, J: 3.2, friction: 3e-4, layout: 'pyramid4' },
+    mtq: { mMax: 3200 },
+    engine: { thrust: 80000, isp: 330, misalign: 0, offset: [-3.75, 0.001, -0.001] },
+    rcs: { thrust: 150, arm: 1.9, isp: 290 },
+    cd: 2,
+    cr: 1.35,
+    residualDipole: [2.2, -1.8, 2.2],
+    cpOffset: [-0.35, 0.02, -0.03],
+    power: { batteryWh: 18000, loadBase: 600, loadAdcs: 320, loadPayload: 1800 },
+    sensors: {
+      gyroArw: 0.002 * (Math.PI / 180) / 60,
+      gyroBiasRw: 5e-9,
+      gyroBias0: 0.6 * (Math.PI / 180) / 3600,
+      starTrackerNoise: 8 / 206265,
+      starTrackerRate: 4,
+      sunExclusion: 32 * (Math.PI / 180),
+      magNoise: 80e-9,
+    },
+  },
 ];
+
+/** 梦舟返回舱分离后的构型 */
+export function capsuleConfig(cfg: SatelliteConfig, shield = true): SatelliteConfig {
+  const c = cfg.capsule!;
+  return {
+    ...cfg, dryMass: c.dryMass - (shield ? 0 : c.heatshield), propellant: c.propellant, bus: [3.4, 4.1, 4.1],
+    wing: { ...cfg.wing, count: 0, length: 0, width: 0, mass: 0 }, engine: { ...cfg.engine, thrust: 0 },
+  };
+}
+
+/** 揽月登月舱在推进舱分离后的构型 */
+export function landerConfig(cfg: SatelliteConfig): SatelliteConfig {
+  const l = cfg.lander!;
+  return { ...cfg, dryMass: l.dryMass, propellant: l.propellant, bus: [4.4, 4.4, 4.4], engine: { ...cfg.engine, thrust: l.thrust, isp: l.isp, offset: [-1.5, 0.001, -0.001] } };
+}
 
 /** 反作用飞轮安装矩阵（列 = 飞轮转轴在本体系的方向） */
 export function wheelAxes(layout: 'ortho3' | 'pyramid4'): Vec3[] {

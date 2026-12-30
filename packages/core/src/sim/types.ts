@@ -1,6 +1,6 @@
 import type { Quat, Vec3 } from '../math';
 import type { LauncherConfig, LiveryId, RecoveryMode } from '../vehicle/launcher';
-import type { SatelliteConfig } from '../vehicle/spacecraft';
+import type { SatelliteConfig, SpacecraftKind } from '../vehicle/spacecraft';
 import type { AdcsSettings, AttMode, ControlLaw } from '../attitude/adcs';
 
 export type Phase = 'PRELAUNCH' | 'COUNTDOWN' | 'ASCENT' | 'COAST' | 'ORBIT' | 'FAILED';
@@ -88,7 +88,85 @@ export type Command =
   /** 伴星：最多 6 颗，按轨道根数（km、°）在当前时刻放入轨道；空列表清除。 */
   | { cmd: 'companions'; list: CompanionSpec[] }
   /** 跳过发射，直接把卫星注入指定轨道（km、°）。 */
+  | { cmd: 'moon-orbit'; alt: number }
+  /** 梦舟：return 规划离轨返回，其余为返回舱的手动动作 */
+  | { cmd: 'capsule'; action: 'return' | 'separate' | 'drogue' | 'main' | 'shield' | 'auto'; site?: string }
+  /** 揽月：落月、月面起飞、中止 */
+  | { cmd: 'lander'; action: 'land' | 'liftoff' | 'abort' }
   | { cmd: 'inject'; hp: number; ha: number; inc: number; raan?: number; argp?: number; nu?: number };
+
+export type CapsulePhase = 'COAST' | 'ENTRY' | 'DROGUE' | 'MAIN' | 'LANDED' | 'SPLASHED' | 'FAILED';
+
+/** 梦舟返回舱遥测（位置、姿态与 sat 相同） */
+export interface CapsuleSnap {
+  phase: CapsulePhase;
+  t: number;
+  drogue: number;
+  main: number;
+  shield: boolean;
+  bags: number;
+  alt: number; // m
+  speed: number; // 相对大气 m/s
+  vDown: number;
+  heat: number; // kW/m²
+  peakHeat: number;
+  decel: number; // g
+  peakG: number;
+  bank: number; // deg
+  lat: number;
+  lon: number;
+  water: boolean;
+  touchdown: number;
+  sinceLanding: number;
+  auto: boolean;
+  target: { lat: number; lon: number; name: string } | null;
+  missKm: number | null;
+  mass: number;
+  service: { r: Vec3; v: Vec3; q: Quat; alive: boolean; heat: number; deploy: number } | null;
+  shieldBody: { r: Vec3; q: Quat; alive: boolean } | null;
+}
+
+export type LunarPhase = 'APPROACH' | 'ORBIT' | 'DEORBIT' | 'COAST' | 'BRAKING' | 'DESCENT' | 'LANDED' | 'ASCENT' | 'FAILED';
+
+/** 揽月近月飞行遥测，r / v 为月心惯性系 */
+export interface LunarSnap {
+  phase: LunarPhase;
+  r: Vec3;
+  v: Vec3;
+  alt: number; // 足垫离月面 m
+  vVert: number;
+  vHoriz: number;
+  lat: number;
+  lon: number;
+  throttle: number;
+  accel: number;
+  dvUsed: number;
+  separated: boolean;
+  legs: number;
+  prop: number;
+  stageProp: number;
+  hp: number;
+  ha: number;
+  period: number;
+  /** 下一次点火（近月制动或降轨）的任务时刻 */
+  tNext: number | null;
+  sunEl: number; // 当地太阳高度角 deg
+  touchdown: number;
+  landing: { lat: number; lon: number; t: number } | null;
+  sinceLanding: number;
+  /** 月固系 → 惯性系 */
+  frame: Quat;
+  stage: { r: Vec3; q: Quat; alive: boolean } | null;
+}
+
+/** 计划中的离轨返回 */
+export interface ReturnSnap {
+  site: string;
+  tIgn: number;
+  tLand: number;
+  missKm: number;
+  dv: number;
+}
 
 export interface DebrisSnap {
   id: number;
@@ -358,6 +436,9 @@ export interface Telemetry {
   stepDt: number;
   result: { status: 'pending' | 'success' | 'partial' | 'failed'; text: string };
   recovery: RecoverySnap | null;
+  capsule: CapsuleSnap | null;
+  lunar: LunarSnap | null;
+  returning: ReturnSnap | null;
 }
 
 export interface VehicleGeometry {
@@ -368,5 +449,5 @@ export interface VehicleGeometry {
   fairing: { length: number; diameter: number };
   recovery: RecoveryMode | null;
   livery: LiveryId;
-  satellite: { bus: Vec3; wingLength: number; wingWidth: number; wingCount: number };
+  satellite: { kind: SpacecraftKind; bus: Vec3; wingLength: number; wingWidth: number; wingCount: number };
 }
